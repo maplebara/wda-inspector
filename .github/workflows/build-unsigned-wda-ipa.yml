@@ -1,0 +1,136 @@
+name: Build unsigned WDA IPA for Windows
+
+# Manual-only: produces an UNSIGNED, custom-inspector WebDriverAgent IPA on a
+# GitHub-hosted macOS runner. Signing/installation/launching happen on Windows;
+# no Apple account secrets are stored in this workflow.
+on:
+  workflow_dispatch:
+    inputs:
+      wda_bundle_id:
+        description: 'WDA bundle identifier prefix (Appium updatedWDABundleId)'
+        required: true
+        default: 'com.facebook.WebDriverAgentRunner'
+        type: string
+      xcode_version:
+        description: 'Xcode version available on the macOS runner (official WDA CI pins 16.4)'
+        required: true
+        default: '16.4'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wda-unsigned-ipa-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build-unsigned-wda:
+    name: Build unsigned WDA (macOS)
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      WDA_BUNDLE_ID: ${{ inputs.wda_bundle_id }}
+      XCODE_VERSION: ${{ inputs.xcode_version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js for the inspector checks
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22.22.2'
+
+      - name: Select Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: ${{ inputs.xcode_version }}
+
+      - name: Validate workflow inputs
+        run: |
+          set -euo pipefail
+          if [[ ! "${WDA_BUNDLE_ID}" =~ ^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$ ]]; then
+            echo "::error::wda_bundle_id must be a reverse-DNS bundle identifier"
+            exit 1
+          fi
+          if [[ ! "${XCODE_VERSION}" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then
+            echo "::error::xcode_version must look like 16.4"
+            exit 1
+          fi
+
+      - name: Show toolchain
+        run: |
+          node --version
+          python3 --version
+          xcodebuild -version
+          xcodebuild -showsdks
+
+      - name: Check inspector assets and browser-side logic
+        working-directory: packages/webdriveragent
+        run: |
+          node Scripts/build-inspector-assets.mjs --check
+          node --test Scripts/inspector-ui.test.mjs
+
+      - name: Test the unsigned IPA packager
+        working-directory: packages/webdriveragent
+        run: python3 -B Scripts/ci/test_package_unsigned_wda.py
+
+      - name: Build and package unsigned WDA
+        working-directory: packages/webdriveragent
+        env:
+          DERIVED_DATA_PATH: ${{ runner.temp }}/wda-derived-data
+          OUTPUT_DIR: ${{ github.workspace }}/packages/webdriveragent/build/unsigned-wda
+        run: bash Scripts/ci/build-unsigned-ipa.sh
+
+      - name: Publish artifact summary
+        env:
+          OUTPUT_DIR: ${{ github.workspace }}/packages/webdriveragent/build/unsigned-wda
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          output = Path(os.environ["OUTPUT_DIR"])
+          info = json.loads((output / "build-info.json").read_text(encoding="utf-8"))
+          summary = "\n".join([
+              "## Unsigned WDA IPA",
+              "",
+              f"- Artifact: `{info['artifact']}` (unsigned, build on macOS)",
+              f"- Actual bundle ID: `{info['bundleId']}`",
+              f"- Appium `updatedWDABundleId`: `{info['appiumUpdatedWdaBundleId']}`",
+              f"- Device families: `{info['supportedDeviceFamilies']}` (iPhone + iPad)",
+              f"- Inspector marker verified: `{info['inspectorMarkerVerified']}`",
+              f"- SHA-256: `{info['sha256']}`",
+              "- Download the artifact, extract the IPA on Windows, then sign/install with Sideloadly.",
+              "- This workflow does not sign the app and does not prove that the free-Apple-ID launch path succeeded.",
+          ])
+          print(summary)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as stream:
+              stream.write(summary + "\n")
+          PY
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: wda-unsigned-ipa-${{ github.run_number }}
+          path: |
+            packages/webdriveragent/build/unsigned-wda/WebDriverAgentRunner-Runner-unsigned.ipa
+            packages/webdriveragent/build/unsigned-wda/build-info.json
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload build diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: wda-build-diagnostics-${{ github.run_number }}
+          path: packages/webdriveragent/build/unsigned-wda/xcodebuild.log
+          if-no-files-found: ignore
+          retention-days: 7

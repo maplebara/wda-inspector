@@ -1,0 +1,282 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="referrer" content="no-referrer">
+  <meta name="theme-color" content="#0a0e14">
+  <title>WDA Inspector · iOS 界面检查器</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%23ffb257'/%3E%3Cpath d='M18 24v-6h6M46 24v-6h-6M18 40v6h6M46 40v6h-6' fill='none' stroke='%231c1307' stroke-width='4' stroke-linecap='round'/%3E%3Ccircle cx='32' cy='32' r='8' fill='none' stroke='%231c1307' stroke-width='4'/%3E%3Ccircle cx='32' cy='32' r='2.6' fill='%231c1307'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/inspector/inspector.css">
+  <script type="module" src="/inspector/inspector.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#tree-search">跳到控件搜索</a>
+
+  <div class="app">
+    <header class="topbar" aria-label="WDA Inspector 顶栏">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 32 32" fill="none" focusable="false">
+            <path d="M8 12V8h4M24 12V8h-4M8 20v4h4M24 20v4h-4" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>
+            <circle cx="16" cy="16" r="4.4" stroke="currentColor" stroke-width="2.2"/>
+            <circle cx="16" cy="16" r="1.35" fill="currentColor"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <h1 class="brand-name"><span class="brand-wda">WDA</span><span class="brand-inspector">Inspector</span></h1>
+          <p class="brand-sub">iOS 界面检查器</p>
+        </div>
+      </div>
+
+      <div class="app-block" aria-label="目标应用">
+        <span class="app-glyph" aria-hidden="true"><svg class="icon"><use href="#i-app"></use></svg></span>
+        <div class="app-copy">
+          <span class="app-overline">目标应用</span>
+          <div class="app-title-line">
+            <span class="app-name" id="app-name">正在读取…</span>
+            <span class="app-pid" id="app-pid" hidden></span>
+          </div>
+          <code class="app-bundle" id="app-bundle">等待快照</code>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <div class="status-row">
+          <span class="session-pill" id="session-pill" data-state="idle" title="正在连接 WebDriverAgent">
+            <span class="session-dot" aria-hidden="true"></span>
+            <span id="session-text">连接中</span>
+          </span>
+          <span class="topbar-stat" title="控件树中的节点总数">
+            <svg class="icon" aria-hidden="true"><use href="#i-tree"></use></svg>
+            <span><b id="stat-nodes">—</b> 节点</span>
+          </span>
+          <span class="topbar-stat" title="isVisible 不为 false 的节点数量">
+            <svg class="icon" aria-hidden="true"><use href="#i-eye"></use></svg>
+            <span><b id="stat-visible">—</b> 可见</span>
+          </span>
+        </div>
+        <div class="control-row">
+          <span class="updated" title="快照最后更新时间">
+            <span class="updated-label">最后更新</span>
+            <time id="last-updated">—</time>
+          </span>
+          <label class="auto-control" id="auto-control" for="auto-refresh" title="自动刷新间隔（默认关闭）">
+            <span class="auto-label">自动刷新</span>
+            <span class="select-wrap">
+              <select id="auto-refresh" aria-label="自动刷新间隔">
+                <option value="0" selected>关闭</option>
+                <option value="1000">1 秒</option>
+                <option value="2000">2 秒</option>
+                <option value="5000">5 秒</option>
+              </select>
+              <svg class="icon select-arrow" aria-hidden="true"><use href="#i-chevron"></use></svg>
+            </span>
+          </label>
+          <button class="btn btn--primary refresh-btn" id="refresh-btn" type="button" title="刷新快照 (F5)" aria-label="刷新快照，快捷键 F5">
+            <svg class="icon btn-icon" aria-hidden="true"><use href="#i-refresh"></use></svg>
+            <span id="refresh-text">刷新</span>
+            <kbd class="btn-kbd">F5</kbd>
+          </button>
+        </div>
+      </div>
+      <div class="top-progress" id="top-progress" hidden aria-hidden="true"><i></i></div>
+    </header>
+
+    <div class="error-banner" id="error-banner" role="alert" aria-live="assertive" hidden>
+      <span class="error-icon" aria-hidden="true"><svg class="icon"><use href="#i-warning"></use></svg></span>
+      <div class="error-copy">
+        <div class="error-head">
+          <strong id="error-title">刷新失败</strong>
+          <code class="error-code" id="error-code"></code>
+        </div>
+        <p class="error-message" id="error-message"></p>
+        <p class="error-note" id="error-note" hidden></p>
+      </div>
+      <div class="error-actions">
+        <button class="btn btn--ghost btn--sm" id="error-retry" type="button" title="重试获取快照">
+          <svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>
+          <span id="error-retry-text">重试</span>
+        </button>
+        <button class="icon-btn" id="error-dismiss" type="button" title="关闭错误提示" aria-label="关闭错误提示">
+          <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+    </div>
+
+    <main class="workspace">
+      <aside class="panel tree-panel" aria-label="控件层级面板">
+        <div class="panel-head tree-head">
+          <h2 class="panel-title"><span class="panel-index">01</span>控件层级</h2>
+          <div class="head-actions">
+            <button class="mini-btn" id="expand-all" type="button" title="展开全部节点" aria-label="展开全部节点">
+              <svg class="icon" aria-hidden="true"><use href="#i-expand"></use></svg><span>展开全部</span>
+            </button>
+            <button class="mini-btn" id="collapse-all" type="button" title="折叠全部节点" aria-label="折叠全部节点">
+              <svg class="icon" aria-hidden="true"><use href="#i-collapse"></use></svg><span>折叠全部</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="tree-tools">
+          <div class="search-box">
+            <svg class="icon search-icon" aria-hidden="true"><use href="#i-search"></use></svg>
+            <input id="tree-search" type="search" placeholder="搜索控件…" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search" aria-label="按类型、标签、名称、值或 rawIdentifier 搜索控件" title="按类型、标签、名称、值或 rawIdentifier 搜索（快捷键 / 或 Ctrl+K）">
+            <kbd class="search-kbd" id="search-kbd" title="按 / 聚焦搜索">/</kbd>
+            <button class="search-clear" id="search-clear" type="button" title="清除搜索" aria-label="清除搜索" hidden><svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg></button>
+          </div>
+          <div class="filter-row">
+            <label class="switch" for="hide-invisible" title="从树中隐藏 isVisible=false 的节点（不改动快照）">
+              <input class="switch-input" id="hide-invisible" type="checkbox" role="switch" aria-label="隐藏不可见节点">
+              <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+              <span class="switch-text">隐藏不可见</span>
+            </label>
+            <span class="invisible-count" id="invisible-count" title="不可见节点数量">—</span>
+          </div>
+          <div class="search-status" id="search-status" hidden>
+            <span id="search-status-text"></span>
+            <button class="link-btn" id="search-status-clear" type="button">清除搜索</button>
+          </div>
+        </div>
+
+        <div class="tree-scroll" id="tree-scroll">
+          <div class="tree-skeleton" id="tree-skeleton" aria-hidden="true" hidden>
+            <div class="sk-row sk-row--d0"><span class="sk-bar sk-tw"></span><span class="sk-bar sk-type"></span><span class="sk-bar sk-text"></span></div>
+            <div class="sk-row sk-row--d1"><span class="sk-bar sk-tw"></span><span class="sk-bar sk-type"></span><span class="sk-bar sk-text sk-text--short"></span></div>
+            <div class="sk-row sk-row--d2"><span class="sk-bar sk-tw"></span><span class="sk-bar sk-type"></span><span class="sk-bar sk-text"></span></div>
+            <div class="sk-row sk-row--d2"><span class="sk-bar sk-tw"></span><span class="sk-bar sk-type sk-type--short"></span><span class="sk-bar sk-text sk-text--short"></span></div>
+            <div class="sk-row sk-row--d3"><span class="sk-bar sk-tw"></span><span class="sk-bar sk-type"></span><span class="sk-bar sk-text"></span></div>
+            <div class="sk-row sk-row--d3"><span class="sk-bar sk-tw"></span><span class="sk-bar sk-type"></span><span class="sk-bar sk-text sk-text--short"></span></div>
+            <div class="sk-row sk-row--d2"><span class="sk-bar sk-tw"></span><span class="sk-bar sk-type"></span><span class="sk-bar sk-text"></span></div>
+            <div class="sk-row sk-row--d3"><span class="sk-bar sk-tw"></span><span class="sk-bar sk-type sk-type--short"></span><span class="sk-bar sk-text"></span></div>
+            <div class="sk-row sk-row--d1"><span class="sk-bar sk-tw"></span><span class="sk-bar sk-type"></span><span class="sk-bar sk-text sk-text--short"></span></div>
+          </div>
+          <div class="tree-empty" id="tree-empty" hidden>
+            <div class="tree-empty-art" aria-hidden="true"><svg class="icon"><use id="tree-empty-use" href="#i-layers"></use></svg></div>
+            <h3 class="tree-empty-title" id="tree-empty-title">控件树为空</h3>
+            <p class="tree-empty-text" id="tree-empty-text"></p>
+            <button class="btn btn--ghost btn--sm" id="tree-empty-clear" type="button" hidden>清除搜索</button>
+          </div>
+          <div class="tree-spacer" id="tree-spacer"><div class="tree-rows" id="tree-rows" role="tree" aria-label="控件层级树"></div></div>
+        </div>
+
+        <div class="tree-foot" aria-hidden="true">
+          <span><kbd>↑</kbd><kbd>↓</kbd> 导航</span>
+          <span><kbd>Enter</kbd> 选中</span>
+          <span><kbd>/</kbd> 搜索</span>
+        </div>
+      </aside>
+
+      <section class="panel stage-panel" aria-label="设备屏幕与控件高亮">
+        <div class="panel-head stage-head">
+          <div class="stage-heading">
+            <h2 class="panel-title"><span class="panel-index">02</span>设备屏幕</h2>
+            <span class="stage-meta" id="stage-meta">等待快照</span>
+          </div>
+          <div class="stage-tools">
+            <span class="coords" title="鼠标所在位置的 iOS 逻辑点坐标">
+              <svg class="icon" aria-hidden="true"><use href="#i-crosshair"></use></svg>
+              <span class="coords-label">指针</span>
+              <output id="pointer-coords" aria-label="鼠标逻辑点坐标">—</output>
+            </span>
+            <div class="zoom-group" role="group" aria-label="截图缩放">
+              <button class="zoom-btn" id="zoom-out" type="button" title="缩小 (-)" aria-label="缩小截图，快捷键减号" disabled><svg class="icon" aria-hidden="true"><use href="#i-minus"></use></svg></button>
+              <button class="zoom-fit" id="zoom-fit" type="button" title="适应窗口 (0)" aria-label="截图适应窗口，快捷键 0" aria-pressed="true" disabled>适应</button>
+              <output class="zoom-value" id="zoom-value" aria-label="当前缩放比例" title="缩放比例（相对 iOS 逻辑点）">—</output>
+              <button class="zoom-btn" id="zoom-in" type="button" title="放大 (+)" aria-label="放大截图，快捷键加号" disabled><svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg></button>
+            </div>
+          </div>
+        </div>
+
+        <div class="stage-body" id="stage-body">
+          <div class="stage-scroll" id="stage-scroll">
+            <div class="stage-canvas" id="stage-canvas">
+              <div class="screen-wrap" id="screen-wrap" hidden>
+                <div class="screen-layer">
+                  <img id="screenshot" alt="当前设备屏幕截图" draggable="false" decoding="async">
+                </div>
+                <div class="overlay" id="overlay" aria-hidden="true">
+                  <div class="highlight highlight--hover" id="hover-highlight" hidden><span class="highlight-tag" id="hover-tag"></span></div>
+                  <div class="highlight highlight--selected" id="selected-highlight" hidden>
+                    <span class="highlight-tag" id="selected-tag"></span>
+                    <i class="handle handle--tl"></i><i class="handle handle--tr"></i><i class="handle handle--bl"></i><i class="handle handle--br"></i>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="stage-state" id="stage-state" hidden>
+            <div class="state-art" id="stage-state-art" aria-hidden="true"></div>
+            <h3 class="state-title" id="stage-state-title"></h3>
+            <p class="state-text" id="stage-state-text"></p>
+            <button class="btn btn--soft" id="stage-retry" type="button" hidden>重新获取快照</button>
+          </div>
+          <div class="stage-note" id="stage-note" hidden>
+            <svg class="icon" aria-hidden="true"><use href="#i-eye-off"></use></svg>
+            <span>选中控件位于屏幕外或尺寸为 0</span>
+          </div>
+        </div>
+
+        <div class="stage-foot" aria-hidden="true">
+          <span>悬停预览 <i>·</i> 点击选中 <i>·</i> 空白取消</span>
+          <span>逻辑点 / pt</span>
+        </div>
+      </section>
+
+      <aside class="panel details-panel" aria-label="选中控件属性面板">
+        <div class="panel-head details-head">
+          <h2 class="panel-title"><span class="panel-index">03</span>控件属性</h2>
+          <button class="btn btn--outline btn--sm copy-btn" id="copy-json" type="button" disabled title="选择控件后可复制 JSON" aria-label="复制选中控件 JSON">
+            <svg class="icon" aria-hidden="true"><use id="copy-icon-use" href="#i-copy"></use></svg>
+            <span id="copy-label">复制 JSON</span>
+          </button>
+        </div>
+        <div class="details-body" id="details-body">
+          <div class="details-empty" id="details-empty">
+            <div class="empty-art" aria-hidden="true"><svg class="icon"><use href="#i-cursor"></use></svg></div>
+            <h3 class="empty-title" id="details-empty-title">尚未选择控件</h3>
+            <p class="empty-text" id="details-empty-text">将鼠标移到设备屏幕上预览并点击控件，固定选中后在此查看全部属性；也可以从左侧层级树选择。</p>
+            <div class="empty-hints" id="details-empty-hints">
+              <span><kbd>Esc</kbd> 取消选择</span>
+              <span><kbd>/</kbd> 搜索控件</span>
+            </div>
+          </div>
+          <div class="details-content" id="details-content" hidden></div>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite" aria-atomic="true"></div>
+
+  <svg class="sprite" aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.35 6.1"/><path d="M20 4v7h-7"/></symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="2.5"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7.2v5.6"/><circle cx="12" cy="16.4" r="1" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-warning" viewBox="0 0 24 24"><path d="M12 3.5 21.5 20h-19L12 3.5Z"/><path d="M12 9.5v4.5"/><circle cx="12" cy="17" r="1" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-expand" viewBox="0 0 24 24"><path d="m6 6 6 6 6-6"/><path d="m6 13 6 6 6-6"/></symbol>
+    <symbol id="i-collapse" viewBox="0 0 24 24"><path d="m6 18 6-6 6 6"/><path d="m6 11 6-6 6 6"/></symbol>
+    <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3.8-7 10-7 10 7 10 7-3.8 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></symbol>
+    <symbol id="i-eye-off" viewBox="0 0 24 24"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><path d="M14.12 14.12a3 3 0 1 1-4.24-4.24"/><path d="M2 2l20 20"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5 9-5Z"/><path d="m3 12 9 5 9-5"/><path d="m3 16 9 5 9-5"/></symbol>
+    <symbol id="i-tree" viewBox="0 0 24 24"><circle cx="12" cy="5" r="2.2"/><circle cx="6" cy="18.5" r="2.2"/><circle cx="18" cy="18.5" r="2.2"/><path d="M12 7.2v4.6M6 16.3v-1.5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v1.5"/></symbol>
+    <symbol id="i-device" viewBox="0 0 24 24"><rect x="5" y="2.5" width="14" height="19" rx="2.6"/><path d="M10 18.5h4"/><path d="M9.5 5.5h5"/></symbol>
+    <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2.5"/><circle cx="8.5" cy="9.5" r="1.6"/><path d="m21 15-5-5L5 20"/></symbol>
+    <symbol id="i-crosshair" viewBox="0 0 24 24"><circle cx="12" cy="12" r="6.5"/><path d="M12 2.5v5M12 16.5v5M2.5 12h5M16.5 12h5"/></symbol>
+    <symbol id="i-cursor" viewBox="0 0 24 24"><path d="M5 3.5 18.5 11l-6.2 1.6L9.8 19 5 3.5Z"/></symbol>
+    <symbol id="i-minus" viewBox="0 0 24 24"><path d="M6 12h12"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 6v12M6 12h12"/></symbol>
+    <symbol id="i-app" viewBox="0 0 24 24"><rect x="3" y="3" width="7.5" height="7.5" rx="2"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="2"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="2"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="2"/></symbol>
+  </svg>
+
+  <noscript>
+    <div class="noscript">WDA Inspector 需要启用 JavaScript 才能读取设备快照。请在浏览器中允许 JavaScript 后重新加载页面。</div>
+  </noscript>
+</body>
+</html>
