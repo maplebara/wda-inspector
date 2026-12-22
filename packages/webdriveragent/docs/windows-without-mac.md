@@ -67,6 +67,8 @@ GitHub 仓库/fork，并确认该仓库的 **Actions** 已启用。公开仓库�
   的旧 WDA 当成自定义构建发布；
 - 从打包树移除宿主 App **顶层** `Frameworks/`（使 XCTest 使用设备自带库），但保留
   `PlugIns/WebDriverAgentRunner.xctest/Frameworks/WebDriverAgentLib.framework`；
+- Xcode 构建前显式 `chmod +x` Shell 构建/图标脚本，避免从 Windows 新建 Git 仓库时丢失
+  `100755` 可执行位导致 `Scripts/embed-runner-icon.sh: Permission denied`；
 - 移除残留 `_CodeSignature` 与 `embedded.mobileprovision`，生成根为
   `Payload/WebDriverAgentRunner-Runner.app` 的真正 IPA，并输出 SHA-256。
 
@@ -203,6 +205,7 @@ Appium 当前对 Windows/Linux 宿主提供有限支持：只支持 iOS 18+ 真�
 | --- | --- |
 | Actions 无法运行/没有 Run workflow | 工作流必须在默认分支或通过 Actions 页面选择包含它的分支；fork 仓库需手动启用 Actions |
 | macOS 作业找不到 Xcode 版本 | 看 `Show toolchain` 的输出，改用 runner 已安装的 `xcode_version`；默认按 Appium 官方 CI 用 16.4 |
+| macOS 构建报 `Scripts/embed-runner-icon.sh: Permission denied` | Windows 新建的 Git 仓库可能把 `.sh` 记录成 `100644`。工作流已在构建前 `chmod +x`；本机也可运行 `git update-index --chmod=+x packages/webdriveragent/Scripts/embed-runner-icon.sh packages/webdriveragent/Scripts/build.sh packages/webdriveragent/Scripts/ci/*.sh` 修复 Git 模式后提交 |
 | 构建校验报 `does not contain /inspector/api/snapshot marker` | 分支没有包含本次 WDA 后端修改，或检查器生成的 `FBInspectorAssets.h` 未进入构建；先本地跑 `npm run check-inspector` 并提交全部修改 |
 | 打包校验报 `UIDeviceFamily` 错误 | 不是同时支持 iPhone+iPad 的工程配置；确认没有在输入/分支覆盖设备 family |
 | Sideloadly 提示签名或安装失败 | 确认使用未签名 IPA、Apple Devices/iTunes 驱动正常、设备已信任电脑并打开开发者模式；先重启 Sideloadly 并尝试官方较新版本。保留 `build-info.json` 和错误信息，不要换未知来源 IPA |

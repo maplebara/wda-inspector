@@ -52,6 +52,19 @@ jobs:
         with:
           xcode-version: ${{ inputs.xcode_version }}
 
+      - name: Ensure shell scripts are executable
+        working-directory: packages/webdriveragent
+        # Git can lose Unix executable bits when a repository is created from
+        # a Windows working tree. Restore them before Xcode runs its Scheme
+        # post-action (Scripts/embed-runner-icon.sh) directly.
+        run: |
+          chmod +x \
+            Scripts/embed-runner-icon.sh \
+            Scripts/build.sh \
+            Scripts/ci/build-real.sh \
+            Scripts/ci/build-sim.sh \
+            Scripts/ci/build-unsigned-ipa.sh
+
       - name: Validate workflow inputs
         run: |
           set -euo pipefail
