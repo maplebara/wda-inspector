@@ -226,40 +226,36 @@ function normalizeTypeName(type) {
 /* -------------------------------------------------------------------------- */
 
 /**
- * WDA omits flags on some nodes and encodes booleans as "true"/"false" strings.
- * A missing `isVisible` is treated as visible so trees that only expose a
- * partial set of attributes remain inspectable.
+ * WDA omits flags on some nodes and may encode booleans as either "true"/"false"
+ * or "1"/"0" strings (the real `fb_tree` output uses the latter). Treat both
+ * encodings and real booleans/numbers consistently. A missing `isVisible` is
+ * treated as visible so partial trees remain inspectable.
  */
+const TRUE_FLAG_STRINGS = new Set(['true', '1', 'yes', 'on']);
+const FALSE_FLAG_STRINGS = new Set(['false', '0', 'no', 'off']);
+
 export function isNodeVisible(node) {
   if (!isRecord(node)) return false;
   const value = node.isVisible;
   if (value === undefined || value === null || value === '') return true;
-  if (typeof value === 'boolean') return value;
-  if (typeof value === 'number') return value !== 0;
-  if (typeof value === 'string') {
-    const normalized = value.trim().toLowerCase();
-    if (normalized === 'false' || normalized === '0' || normalized === 'no' || normalized === 'off') return false;
-    return true;
-  }
-  return true;
+  return !flagIsFalse(value);
 }
 
 function flagIsTrue(value) {
-  if (value === true || value === 1) return true;
-  if (typeof value === 'string') return value.trim().toLowerCase() === 'true';
+  if (value === true) return true;
+  if (typeof value === 'number') return Number.isFinite(value) && value !== 0;
+  if (typeof value === 'string') return TRUE_FLAG_STRINGS.has(value.trim().toLowerCase());
   return false;
 }
 
 function flagIsFalse(value) {
-  if (value === false || value === 0) return true;
-  if (typeof value === 'string') {
-    const normalized = value.trim().toLowerCase();
-    return normalized === 'false' || normalized === '0' || normalized === 'no' || normalized === 'off';
-  }
+  if (value === false) return true;
+  if (typeof value === 'number') return value === 0;
+  if (typeof value === 'string') return FALSE_FLAG_STRINGS.has(value.trim().toLowerCase());
   return false;
 }
 
-/** Strictly matches the contract's `isAccessible === "true"` (or boolean true). */
+/** True for WDA accessibility flags encoded as "true"/"1" or boolean/number truthy values. */
 export function isNodeAccessible(node) {
   return isRecord(node) && flagIsTrue(node.isAccessible);
 }
@@ -2479,13 +2475,8 @@ function isBooleanFieldKey(key) {
 }
 
 function booleanLabel(value) {
-  if (value === true) return true;
-  if (value === false) return false;
-  if (typeof value === 'string') {
-    const normalized = value.trim().toLowerCase();
-    if (normalized === 'true') return true;
-    if (normalized === 'false') return false;
-  }
+  if (flagIsTrue(value)) return true;
+  if (flagIsFalse(value)) return false;
   return null;
 }
 

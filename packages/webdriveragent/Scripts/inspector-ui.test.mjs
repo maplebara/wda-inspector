@@ -151,12 +151,18 @@ test('visible/accessible flags understand WDA string booleans and defaults', () 
   assert.equal(isNodeVisible({isVisible: false}), false);
   assert.equal(isNodeVisible({isVisible: 'FALSE'}), false);
   assert.equal(isNodeVisible({isVisible: '0'}), false);
+  assert.equal(isNodeVisible({isVisible: '1'}), true);
+  assert.equal(isNodeVisible({isVisible: 1}), true);
   assert.equal(isNodeVisible({isVisible: 'no'}), false);
   assert.equal(isNodeVisible({isVisible: 'true'}), true);
   assert.equal(isNodeVisible(null), false);
 
   assert.equal(isNodeAccessible({isAccessible: 'true'}), true);
   assert.equal(isNodeAccessible({isAccessible: true}), true);
+  assert.equal(isNodeAccessible({isAccessible: '1'}), true);
+  assert.equal(isNodeAccessible({isAccessible: 1}), true);
+  assert.equal(isNodeAccessible({isAccessible: '0'}), false);
+  assert.equal(isNodeAccessible({isAccessible: 0}), false);
   assert.equal(isNodeAccessible({isAccessible: 'false'}), false);
   assert.equal(isNodeAccessible({}), false);
 });
@@ -436,6 +442,50 @@ test('hitTest: respects visibility, zero-size rects, screen bounds and half-open
   assert.equal(hitTest(flat, screen, 20, 300), null);
   assert.equal(hitTest(flat, screen, NaN, 20), null);
   assert.equal(hitTest(flat, {width: 0, height: 0}, 1, 1), null);
+});
+
+test('hitTest: real WDA "1"/"0" flags keep an accessible SearchField clickable over its Other child', () => {
+  // Real `fb_tree` output encodes booleans as "1"/"0". The SearchField is
+  // accessible, while its full-size inner Other wrapper is decorative. Hover
+  // and click must select the field, not treat the wrapper as blank canvas.
+  const tree = node('Application', {x: 0, y: 0, width: 414, height: 896}, {
+    isVisible: '1',
+    isAccessible: '0',
+    children: [
+      node('Window', {x: 0, y: 0, width: 414, height: 896}, {
+        isVisible: '1',
+        isAccessible: '0',
+        children: [
+          node('Other', {x: 0, y: 0, width: 414, height: 896}, {
+            isVisible: '1',
+            isAccessible: '0',
+            children: [
+              node('SearchField', {x: 20, y: 145, width: 374, height: 36}, {
+                label: '搜索',
+                isVisible: '1',
+                isEnabled: '1',
+                isAccessible: '1',
+                isFocused: '0',
+                children: [
+                  node('Other', {x: 20, y: 145, width: 374, height: 36}, {isVisible: '1', isAccessible: '0'}),
+                  node('Button', {x: 369, y: 152, width: 17, height: 22}, {label: '听写', isVisible: '1', isAccessible: '0'}),
+                ],
+              }),
+            ],
+          }),
+        ],
+      }),
+    ],
+  });
+  const flat = flattenTree(tree);
+  const screen = {width: 414, height: 896};
+  const hit = hitTest(flat, screen, 207, 163);
+  assert.equal(hit.node.type, 'SearchField');
+  assert.equal(hit.node.label, '搜索');
+  assert.equal(isBackgroundNode(hit.node), false);
+  // The decorative full-size child would have been chosen without accessible
+  // priority, and UI hit testing would have discarded it as background.
+  assert.equal(flat.find((entry) => entry.node.isAccessible === '0' && entry.childCount === 0 && entry.node.rect.width === 374).node.type, 'Other');
 });
 
 test('clipRectToScreen clips / hides out-of-bounds and zero-size rects', () => {

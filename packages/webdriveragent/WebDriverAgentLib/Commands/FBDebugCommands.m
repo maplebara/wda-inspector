@@ -157,6 +157,23 @@ static BOOL FBInspectorPNGImageSize(NSData *data, NSUInteger *width, NSUInteger 
   return YES;
 }
 
+static BOOL FBInspectorIsVisibleNode(NSDictionary *node)
+{
+  id flag = node[@"isVisible"];
+  if (nil == flag || flag == NSNull.null) {
+    return YES;
+  }
+  if ([flag isKindOfClass:NSNumber.class]) {
+    return [flag boolValue];
+  }
+  if ([flag isKindOfClass:NSString.class]) {
+    NSString *normalized = [[(NSString *)flag stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] lowercaseString];
+    return !([normalized isEqualToString:@"false"] || [normalized isEqualToString:@"0"]
+      || [normalized isEqualToString:@"no"] || [normalized isEqualToString:@"off"]);
+  }
+  return YES;
+}
+
 static NSDictionary<NSString *, NSNumber *> *FBInspectorTreeStats(NSDictionary *tree)
 {
   NSUInteger nodes = 0;
@@ -170,7 +187,7 @@ static NSDictionary<NSString *, NSNumber *> *FBInspectorTreeStats(NSDictionary *
     NSUInteger depth = [entry[@"depth"] unsignedIntegerValue];
     nodes++;
     maxDepth = MAX(maxDepth, depth);
-    if ([@"true" isEqualToString:node[@"isVisible"]]) {
+    if (FBInspectorIsVisibleNode(node)) {
       visible++;
     }
     NSArray *children = [node[@"children"] isKindOfClass:NSArray.class] ? node[@"children"] : @[];

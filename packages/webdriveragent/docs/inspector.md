@@ -257,7 +257,7 @@ iproxy 8100 8100 -u <IPAD_UDID>
     "type": "Application",
     "rawIdentifier": "com.apple.Preferences",
     "rect": { "x": 0, "y": 0, "width": 1024, "height": 1366 },
-    "isVisible": "true",
+    "isVisible": "1",
     "children": ["…递归节点…"]
   },
   "stats": { "nodes": 123, "visible": 80, "maxDepth": 9 }
@@ -267,9 +267,10 @@ iproxy 8100 8100 -u <IPAD_UDID>
 - `screen` 与节点 `rect` 使用 iOS 逻辑点；`screenshot.width/height` 是 PNG 像素尺寸。Retina
   iPad 上两者通常相差设备 scale，前端按逻辑点比例把 `rect` 投影到截图显示区域，不假定 1:1。
 - `tree` 直接来自 WDA 的 `fb_tree` 快照，含 `type/rawIdentifier/name/label/value/rect/
-  isVisible/isEnabled/.../children`。`isVisible` 等布尔属性在 WDA JSON 中是字符串
-  `"true"`/`"false"`。节点没有稳定 ID；页面的选中状态按树路径（如 `0.1.3`）在连续快照间
-  对齐，树变化后路径可能指向不同控件。
+  isVisible/isEnabled/.../children`。`isVisible`、`isAccessible`、`isFocused` 等布尔属性在
+  WDA JSON 中可能是 `"1"`/`"0"`，也可能是 `"true"`/`"false"`；检查器两种编码都识别
+  （真机 `fb_tree` 通常返回 `"1"`/`"0"`）。节点没有稳定 ID；页面的选中状态按树路径
+  （如 `0.1.3`）在连续快照间对齐，树变化后路径可能指向不同控件。
 - 失败时返回非 2xx 的 WDA JSON 错误，例如
   `{"value":{"error":"unable to capture screen","message":"…"}}`。前端显示其中的 `message`。
 - 截图和树分两次向 XCTest 请求，**不是跨两个请求的原子事务**；动画或转场中，两者可能来自
