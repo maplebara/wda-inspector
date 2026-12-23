@@ -246,7 +246,8 @@
             <div class="stage-canvas" id="stage-canvas">
               <div class="screen-wrap" id="screen-wrap" hidden>
                 <div class="screen-layer">
-                  <img id="screenshot" alt="当前设备屏幕截图" draggable="false" decoding="async">
+                  <img id="screenshot" class="is-active" alt="当前设备屏幕截图" draggable="false" decoding="async">
+                  <img id="screenshot-overlay" class="screen-buffer" alt="" aria-hidden="true" draggable="false" decoding="async">
                 </div>
                 <div class="overlay" id="overlay" aria-hidden="true">
                   <div class="highlight highlight--hover" id="hover-highlight" hidden><span class="highlight-tag" id="hover-tag"></span></div>

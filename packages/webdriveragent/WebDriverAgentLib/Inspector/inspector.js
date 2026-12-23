@@ -1212,6 +1212,7 @@ const state = {
   previewUpdated: false,
   treeStale: false,
   imageHash: null,
+  activeImageLayer: 'primary',
 };
 
 const ELEMENT_IDS = {
@@ -1266,6 +1267,7 @@ const ELEMENT_IDS = {
   stageCanvas: 'stage-canvas',
   screenWrap: 'screen-wrap',
   screenshot: 'screenshot',
+  screenshotOverlay: 'screenshot-overlay',
   overlay: 'overlay',
   hoverHighlight: 'hover-highlight',
   hoverTag: 'hover-tag',
@@ -1924,53 +1926,108 @@ function revokeBlobUrl(url) {
   }
 }
 
-function applyImageSource(src, {keepReady = false, hash = null} = {}) {
-  if (!els || !els.screenshot) return;
+function imageLayerElement(layer) {
+  return layer === 'buffer' ? els.screenshotOverlay : els.screenshot;
+}
+
+function imageLayerOf(element) {
+  return element === els.screenshotOverlay ? 'buffer' : 'primary';
+}
+
+function setActiveImageLayer(layer) {
+  const next = layer === 'buffer' ? 'buffer' : 'primary';
+  state.activeImageLayer = next;
+  if (els.screenshot) els.screenshot.classList.toggle('is-active', next === 'primary');
+  if (els.screenshotOverlay) els.screenshotOverlay.classList.toggle('is-active', next === 'buffer');
+}
+
+/**
+ * Double-buffered screenshot swap. The new frame always loads in the hidden
+ * layer; the old visible layer stays on screen until the new frame has loaded,
+ * so replacing `src` never exposes a blank/black frame mid-animation.
+ */
+function applyImageSource(src, {hash = null} = {}) {
+  if (!els || !els.screenshot || !els.screenshotOverlay) return;
   const previous = state.imageSrc;
   if (previous === src && (state.imageStatus === 'ready' || state.imageStatus === 'loading')) return;
+  const ready = state.imageStatus === 'ready' && !!previous;
+  const targetLayer = ready
+    ? (state.activeImageLayer === 'primary' ? 'buffer' : 'primary')
+    : state.activeImageLayer;
+  const target = imageLayerElement(targetLayer);
+  if (ready) {
+    // The target is hidden, so its previous blob URL is no longer needed.
+    const oldTargetSrc = target.getAttribute('src') || '';
+    if (oldTargetSrc && oldTargetSrc !== src) revokeBlobUrl(oldTargetSrc);
+  }
   state.imageToken += 1;
   const token = state.imageToken;
   state.imageSrc = src;
   state.imageHash = hash || null;
-  // Live preview frames keep the stage usable while they decode; otherwise a
-  // quick second gesture could be ignored during the ~50ms image swap.
-  if (!(keepReady && state.imageStatus === 'ready')) state.imageStatus = 'loading';
-  els.screenshot.dataset.loadToken = String(token);
-  els.screenshot.src = src;
-  if (previous && previous !== src) revokeBlobUrl(previous);
+  if (!ready) {
+    state.imageStatus = 'loading';
+    setActiveImageLayer(targetLayer);
+  }
+  target.dataset.loadToken = String(token);
+  target.src = src;
 }
 
 function syncScreenshot() {
   const shot = state.snapshot ? state.snapshot.screenshot : null;
   if (!shot || !shot.base64) {
-    const previous = state.imageSrc;
     state.imageToken += 1;
     state.imageSrc = null;
     state.imageHash = null;
     state.imageStatus = 'idle';
-    els.screenshot.removeAttribute('src');
-    els.screenshot.removeAttribute('data-load-token');
-    if (previous) revokeBlobUrl(previous);
+    for (const layer of [els.screenshot, els.screenshotOverlay]) {
+      if (!layer) continue;
+      const oldSrc = layer.getAttribute('src') || '';
+      if (oldSrc) revokeBlobUrl(oldSrc);
+      layer.removeAttribute('src');
+      layer.removeAttribute('data-load-token');
+    }
+    setActiveImageLayer('primary');
     return;
   }
   applyImageSource(`data:${shot.mimeType};base64,${shot.base64}`, {hash: hashBase64Image(shot.base64)});
 }
 
-function handleScreenshotLoad() {
-  const token = Number(els.screenshot.dataset.loadToken || '0');
+function handleScreenshotLoad(event) {
+  const target = event && event.currentTarget && event.currentTarget.nodeType === 1 ? event.currentTarget : null;
+  if (!target) return;
+  const token = Number(target.dataset.loadToken || '0');
   if (token !== state.imageToken) return;
   if (state.imageStatus !== 'loading' && state.imageStatus !== 'ready') return;
-  state.imageStatus = 'ready';
-  applyScreenshotLayout();
-  renderStageState();
-  updateOverlay();
-  updatePointerCoords();
+  const layer = imageLayerOf(target);
+  const activate = () => {
+    if (token !== state.imageToken) return;
+    if (state.imageStatus !== 'loading' && state.imageStatus !== 'ready') return;
+    // The hidden layer is decoded: make it visible and keep the old layer
+    // loaded underneath as the next hidden buffer.
+    setActiveImageLayer(layer);
+    state.imageStatus = 'ready';
+    applyScreenshotLayout();
+    renderStageState();
+    updateOverlay();
+    updatePointerCoords();
+  };
+  // `load` can fire just before the bitmap is ready to paint. Waiting for
+  // decode() before flipping visibility avoids a one-frame blank on the new layer.
+  if (typeof target.decode === 'function') {
+    target.decode().then(activate, activate);
+  } else {
+    activate();
+  }
 }
 
-function handleScreenshotError() {
-  const token = Number(els.screenshot.dataset.loadToken || '0');
+function handleScreenshotError(event) {
+  const target = event && event.currentTarget && event.currentTarget.nodeType === 1 ? event.currentTarget : null;
+  if (!target) return;
+  const token = Number(target.dataset.loadToken || '0');
   if (token !== state.imageToken) return;
   if (state.imageStatus !== 'loading' && state.imageStatus !== 'ready') return;
+  // A failed hidden-buffer load must not blank an already visible frame.
+  if (imageLayerOf(target) !== state.activeImageLayer && state.imageStatus === 'ready') return;
   state.imageStatus = 'error';
   applyScreenshotLayout();
   renderStageState();
@@ -3125,7 +3182,7 @@ function applyLivePreviewBlob(blob, hash) {
   } catch {
     return;
   }
-  applyImageSource(url, {keepReady: true, hash});
+  applyImageSource(url, {hash});
   state.previewUpdated = true;
   state.treeStale = true;
   renderSyncUI();
@@ -4205,6 +4262,8 @@ function bindEvents() {
   els.stageScroll.addEventListener('click', handleStageBackgroundClick);
   els.screenshot.addEventListener('load', handleScreenshotLoad);
   els.screenshot.addEventListener('error', handleScreenshotError);
+  els.screenshotOverlay.addEventListener('load', handleScreenshotLoad);
+  els.screenshotOverlay.addEventListener('error', handleScreenshotError);
   document.addEventListener('keydown', handleGlobalKeyDown);
   window.addEventListener('resize', handleWindowResize);
   window.addEventListener('blur', handleWindowBlur);

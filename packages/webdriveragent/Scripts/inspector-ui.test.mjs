@@ -1138,6 +1138,7 @@ test('inspector HTML exposes the mode switch and compact action controls', async
     'stage-busy',
     'gesture-origin',
     'gesture-line',
+    'screenshot-overlay',
   ];
   for (const id of requiredIds) {
     assert.match(html, new RegExp(`id="${id}"`), `missing #${id}`);
@@ -1187,6 +1188,9 @@ test('inspector JS uses the contract action endpoints and no unsafe HTML sinks',
   assert.match(source, /requestPreviewScreenshot/);
   assert.match(source, /watchLiveScreenshots/);
   assert.match(source, /shouldStopLivePreview/);
+  assert.match(source, /setActiveImageLayer/);
+  assert.match(source, /screenshotOverlay/);
+  assert.match(source, /\.decode\(\)/);
   assert.doesNotMatch(source, /ACTION_SETTLE_MS/, 'actions must not wait for a fixed settle before refreshing');
   assert.match(source, /method:\s*'POST'/);
   assert.match(source, /Content-Type':\s*'application\/json'/);
