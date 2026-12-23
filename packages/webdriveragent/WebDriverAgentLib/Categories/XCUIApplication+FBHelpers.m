@@ -42,6 +42,8 @@
 
 static NSString* const FBUnknownBundleId = @"unknown";
 
+typedef NSMapTable<id<FBXCElementSnapshot>, NSNumber *> FBInspectorVisibilityOverrideMap;
+
 static NSString* const FBExclusionAttributeFrame = @"frame";
 static NSString* const FBExclusionAttributeEnabled = @"enabled";
 static NSString* const FBExclusionAttributeVisible = @"visible";
@@ -126,6 +128,130 @@ NSDictionary<NSString *, NSString *> *customExclusionAttributesMap(void) {
 - (void)fb_activateWaitingForSystemTransition:(BOOL)shouldWait;
 @end
 
+// Inspector-only visibility resolution.
+//
+// The generic `fb_tree` path resolves `isVisible` for every node by asking
+// XCTest for the live AX visibility attribute (see `fb_isVisible`), which costs
+// seconds on real devices. The inspector can afford exact queries only for
+// accessible elements (usually a small fraction of the tree: e.g. 16 out of 189
+// nodes on the Settings root) and derives the rest from data the snapshot
+// already carries:
+//
+//  1. A cached `isVisible` additional attribute is authoritative.
+//  2. A non-accessible node with any visible descendant is visible (the same
+//     shortcut as `fb_isVisible`; a hidden AX node never has a visible child).
+//  3. Empty frames are hidden.
+//  4. Non-accessible structural wrappers that repeat their parent's frame and
+//     have no visible descendant are hidden shadow layers. Live AX reports
+//     these as invisible even though their frame is not empty, and they would
+//     otherwise add dozens of duplicate hit-test candidates to the inspector.
+//  5. Everything else is judged from the snapshot display geometry:
+//     `visibleFrame` first, then "intersects the application frame" so a
+//     partially clipped or under-a-bar element is not reported hidden just
+//     because XCTest left `visibleFrame` empty.
+//
+// Accessible elements go through the regular `wdVisible` logic at the same
+// (pre-order) point in the traversal as `fb_tree:`, so they keep the exact same
+// value and snapshot-cache side effects; there are few of them and each may
+// perform one live AX query. Non-accessible children are resolved before their
+// parent so rule 2 can use already-resolved descendants. When
+// `FBDisplaySnapshotsForTree` provides a counterpart map (hinge-capable devices
+// or an explicitly selected display), every node keeps using
+// `geometry.wdVisible` exactly like `fb_tree:` so multi-display and Control
+// Center visibility is unchanged; such devices simply do not get the derived
+// fast path.
+
+static FBInspectorVisibilityOverrideMap *FBInspectorVisibilityOverrides(void)
+{
+  // Snapshot identity is pointer identity; matches FBDisplaySnapshotsForTree.
+  return [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsObjectPointerPersonality
+                              valueOptions:NSPointerFunctionsStrongMemory];
+}
+
+static NSNumber *FBInspectorCachedVisibility(id<FBXCElementSnapshot> snapshot)
+{
+  NSDictionary *additionalAttributes = snapshot.additionalAttributes;
+  return nil == additionalAttributes ? nil : additionalAttributes[FB_XCAXAIsVisibleAttribute];
+}
+
+static BOOL FBInspectorCheapVisibility(FBXCElementSnapshotWrapper *geometry,
+                                       FBXCElementSnapshotWrapper *parentGeometry,
+                                       CGRect screenFrame,
+                                       BOOL hasScreenFrame)
+{
+  CGRect frame = geometry.wdFrame;
+  if (CGRectIsEmpty(frame)) {
+    return NO;
+  }
+  // A non-accessible structural wrapper that duplicates its parent's frame and
+  // has no visible descendant is a hidden shadow layer (UIKit row/background
+  // views do this). WDA's live `isVisible` query reports them as invisible.
+  if (nil != parentGeometry
+      && (XCUIElementTypeOther == geometry.elementType || XCUIElementTypeWindow == geometry.elementType)
+      && CGRectEqualToRect(frame, parentGeometry.wdFrame)) {
+    return NO;
+  }
+  // Read the snapshot's stored `visibleFrame` directly (never the live
+  // `fb_visibleFrame` fallback, which would issue an AX query). It is normally
+  // empty for hidden elements and non-empty for visible ones, but XCTest
+  // occasionally leaves it empty for a partially clipped element, so on-screen
+  // geometry wins below.
+  if (!CGRectIsEmpty(geometry.snapshot.visibleFrame)) {
+    return YES;
+  }
+  return hasScreenFrame && CGRectIntersectsRect(frame, screenFrame);
+}
+
+static BOOL FBResolveInspectorVisibility(id<FBXCElementSnapshot> snapshot,
+                                        FBDisplaySnapshotMap *displaySnapshots,
+                                        FBInspectorVisibilityOverrideMap *visibilityOverrides,
+                                        FBXCElementSnapshotWrapper *parentGeometry,
+                                        CGRect screenFrame,
+                                        BOOL hasScreenFrame)
+{
+  FBXCElementSnapshotWrapper *wrappedSnapshot = [FBXCElementSnapshotWrapper ensureWrapped:snapshot];
+  id<FBXCElementSnapshot> counterpart = nil == displaySnapshots ? nil : [displaySnapshots objectForKey:snapshot];
+  FBXCElementSnapshotWrapper *geometry = nil == counterpart
+    ? wrappedSnapshot
+    : [FBXCElementSnapshotWrapper ensureWrapped:counterpart];
+
+  // `fb_tree:` resolves every node in pre-order. Accessible nodes (and the
+  // whole tree when a display counterpart map is in play) keep calling
+  // `wdVisible` at the same point in the traversal, so their exact value and
+  // cache side effects match the legacy path.
+  NSNumber *resolvedVisibility = ([wrappedSnapshot isWDAccessible] || nil != displaySnapshots)
+    ? @(geometry.wdVisible)
+    : nil;
+
+  BOOL hasVisibleChild = NO;
+  for (id<FBXCElementSnapshot> child in snapshot.children) {
+    @autoreleasepool {
+      if (FBResolveInspectorVisibility(child, displaySnapshots, visibilityOverrides,
+                                      geometry, screenFrame, hasScreenFrame)) {
+        hasVisibleChild = YES;
+      }
+    }
+  }
+
+  BOOL isVisible;
+  if (nil != resolvedVisibility) {
+    isVisible = resolvedVisibility.boolValue;
+  } else {
+    NSNumber *cachedVisibility = FBInspectorCachedVisibility(geometry.snapshot);
+    if (nil != cachedVisibility) {
+      isVisible = cachedVisibility.boolValue;
+    } else if (hasVisibleChild) {
+      isVisible = YES;
+    } else if (CGRectIsEmpty(geometry.wdFrame)) {
+      isVisible = NO;
+    } else {
+      isVisible = FBInspectorCheapVisibility(geometry, parentGeometry, screenFrame, hasScreenFrame);
+    }
+  }
+  [visibilityOverrides setObject:@(isVisible) forKey:snapshot];
+  return isVisible;
+}
+
 @implementation XCUIApplication (FBHelpers)
 
 + (NSArray<NSDictionary<NSString *, id> *> *)fb_appsInfoWithAxElements:(NSArray<id<FBXCAccessibilityElement>> *)axElements
@@ -209,6 +335,31 @@ NSDictionary<NSString *, NSString *> *customExclusionAttributesMap(void) {
                        excludedAttributes:excludedAttributes];
 }
 
+- (NSDictionary *)fb_inspectorTree
+{
+  id<FBXCElementSnapshot> snapshot = [self fb_standardSnapshot];
+  if (nil == snapshot) {
+    return nil;
+  }
+  // Keep the same display-aware geometry resolution as `fb_tree:`: the
+  // counterpart map drives rect/frame and also holds control-center visibility
+  // overrides on hinge-capable devices.
+  FBDisplaySnapshotMap *displaySnapshots = FBDisplaySnapshotsForTree(snapshot, YES);
+  id<FBXCElementSnapshot> rootCounterpart = nil == displaySnapshots ? nil : [displaySnapshots objectForKey:snapshot];
+  FBXCElementSnapshotWrapper *rootGeometry = [FBXCElementSnapshotWrapper ensureWrapped:
+    nil == rootCounterpart ? snapshot : rootCounterpart];
+  CGRect screenFrame = rootGeometry.wdFrame;
+  BOOL hasScreenFrame = !CGRectIsEmpty(screenFrame) && !CGRectIsInfinite(screenFrame) && !CGRectIsNull(screenFrame);
+  FBInspectorVisibilityOverrideMap *visibilityOverrides = FBInspectorVisibilityOverrides();
+  FBResolveInspectorVisibility(snapshot, displaySnapshots, visibilityOverrides,
+                               nil, screenFrame, hasScreenFrame);
+  return [self.class dictionaryForElement:snapshot
+                         displaySnapshots:displaySnapshots
+                                recursive:YES
+                       excludedAttributes:nil
+                     visibilityOverrides:visibilityOverrides];
+}
+
 - (NSDictionary *)fb_accessibilityTree
 {
   id<FBXCElementSnapshot> snapshot = [self fb_standardSnapshot];
@@ -229,6 +380,23 @@ NSDictionary<NSString *, NSString *> *customExclusionAttributesMap(void) {
                              recursive:(BOOL)recursive
                     excludedAttributes:(nullable NSSet<NSString *> *)excludedAttributes
 {
+  return [self dictionaryForElement:snapshot
+                   displaySnapshots:displaySnapshots
+                          recursive:recursive
+                 excludedAttributes:excludedAttributes
+               visibilityOverrides:nil];
+}
+
+// `visibilityOverrides` lets `fb_inspectorTree` supply pre-resolved visibility
+// while keeping the output schema and every other attribute identical to
+// `fb_tree:`. Pass nil to resolve each node through `geometry.wdVisible` as
+// before (`/source`, accessibility audit and tests).
++ (NSDictionary *)dictionaryForElement:(id<FBXCElementSnapshot>)snapshot
+                      displaySnapshots:(nullable FBDisplaySnapshotMap *)displaySnapshots
+                             recursive:(BOOL)recursive
+                    excludedAttributes:(nullable NSSet<NSString *> *)excludedAttributes
+                  visibilityOverrides:(nullable FBInspectorVisibilityOverrideMap *)visibilityOverrides
+{
   NSMutableDictionary *info = [[NSMutableDictionary alloc] init];
   info[@"type"] = [FBElementTypeTransformer shortStringWithElementType:snapshot.elementType];
   info[@"rawIdentifier"] = FBValueOrNull([snapshot.identifier isEqual:@""] ? nil : snapshot.identifier);
@@ -245,7 +413,9 @@ NSDictionary<NSString *, NSString *> *customExclusionAttributesMap(void) {
   }
   
   if (![excludedAttributes containsObject:FBExclusionAttributeVisible]) {
-    info[FBJsonPrefixedAttributeKey(FBExclusionAttributeVisible)] = @(geometry.wdVisible).stringValue;
+    NSNumber *resolvedVisibility = nil == visibilityOverrides ? nil : [visibilityOverrides objectForKey:snapshot];
+    BOOL isVisible = nil == resolvedVisibility ? geometry.wdVisible : resolvedVisibility.boolValue;
+    info[FBJsonPrefixedAttributeKey(FBExclusionAttributeVisible)] = @(isVisible).stringValue;
   }
 
   NSDictionary<NSString *, NSString *(^)(void)> *attributeBlocks = [self fb_attributeBlockMapForWrappedSnapshot:wrappedSnapshot];
@@ -282,7 +452,8 @@ NSDictionary<NSString *, NSString *> *customExclusionAttributesMap(void) {
         [info[@"children"] addObject:[self dictionaryForElement:childSnapshot
                                                displaySnapshots:displaySnapshots
                                                       recursive:YES
-                                             excludedAttributes:excludedAttributes]];
+                                             excludedAttributes:excludedAttributes
+                                           visibilityOverrides:visibilityOverrides]];
       }
     }
   }

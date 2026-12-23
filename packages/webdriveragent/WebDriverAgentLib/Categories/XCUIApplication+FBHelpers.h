@@ -42,6 +42,18 @@ NS_ASSUME_NONNULL_BEGIN
 - (NSDictionary *)fb_tree:(nullable NSSet<NSString *> *) excludedAttributes;
 
 /**
+ Return the application elements tree used by the inspector snapshot endpoint.
+ The dictionary shape, display geometry and all non-visibility attributes match
+ `fb_tree:nil`. Accessible elements keep the exact `fb_tree:` visibility
+ semantics. On regular single-display sessions non-accessible structural nodes
+ use a cheap visibility value derived from the snapshot instead of one live
+ accessibility query per node; display-aware sessions (hinge / explicitly
+ selected display) keep the legacy visibility resolution. Other consumers
+ (`/source`, tests, WebDriver commands) must keep using `fb_tree:`.
+ */
+- (NSDictionary *)fb_inspectorTree;
+
+/**
  Return application elements accessibility tree in form of nested dictionaries,
  including each element's `rect` dictionary (`x`, `y`, `width`, `height`).
  Both `rect` and visibility filtering use the display-resolved snapshot

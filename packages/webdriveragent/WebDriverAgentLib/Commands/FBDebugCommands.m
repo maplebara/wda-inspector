@@ -497,7 +497,10 @@ static NSString *const SOURCE_FORMAT_DESCRIPTION = @"description";
 {
   FBSession *session = FBSession.activeSession;
   XCUIApplication *application = session.activeApplication ?: XCUIApplication.fb_activeApplication;
-  NSDictionary *tree = [application fb_tree];
+  // Inspector-only fast path: accessible nodes keep the exact wdVisible value,
+  // non-accessible structural nodes use cheap snapshot-derived visibility.
+  // `/source` intentionally keeps using `fb_tree` unchanged.
+  NSDictionary *tree = [application fb_inspectorTree];
   if (nil == tree) {
     return FBResponseWithUnknownErrorFormat(@"Unable to read the accessibility tree of the active application");
   }
