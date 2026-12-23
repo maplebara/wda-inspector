@@ -145,7 +145,11 @@ NSDictionary<NSString *, NSString *> *customExclusionAttributesMap(void) {
 //     have no visible descendant are hidden shadow layers. Live AX reports
 //     these as invisible even though their frame is not empty, and they would
 //     otherwise add dozens of duplicate hit-test candidates to the inspector.
-//  5. Everything else is judged from the snapshot display geometry:
+//  5. Nodes with an off-screen frame, and non-accessible descendants of an
+//     off-screen ancestor, are hidden. Scrollable lists can leave stale child
+//     frames at the top of the screen after their row scrolled out of view; an
+//     off-screen row must still clip all of its non-accessible descendants.
+//  6. Everything else is judged from the snapshot display geometry:
 //     `visibleFrame` first, then "intersects the application frame" so a
 //     partially clipped or under-a-bar element is not reported hidden just
 //     because XCTest left `visibleFrame` empty.
@@ -207,13 +211,17 @@ static BOOL FBResolveInspectorVisibility(id<FBXCElementSnapshot> snapshot,
                                         FBInspectorVisibilityOverrideMap *visibilityOverrides,
                                         FBXCElementSnapshotWrapper *parentGeometry,
                                         CGRect screenFrame,
-                                        BOOL hasScreenFrame)
+                                        BOOL hasScreenFrame,
+                                        BOOL hasOffscreenAncestor)
 {
   FBXCElementSnapshotWrapper *wrappedSnapshot = [FBXCElementSnapshotWrapper ensureWrapped:snapshot];
   id<FBXCElementSnapshot> counterpart = nil == displaySnapshots ? nil : [displaySnapshots objectForKey:snapshot];
   FBXCElementSnapshotWrapper *geometry = nil == counterpart
     ? wrappedSnapshot
     : [FBXCElementSnapshotWrapper ensureWrapped:counterpart];
+  CGRect frame = geometry.wdFrame;
+  BOOL hasUsableFrame = hasScreenFrame && !CGRectIsEmpty(frame) && !CGRectIsInfinite(frame) && !CGRectIsNull(frame);
+  BOOL isOffscreen = hasUsableFrame && !CGRectIntersectsRect(frame, screenFrame);
 
   // `fb_tree:` resolves every node in pre-order. Accessible nodes (and the
   // whole tree when a display counterpart map is in play) keep calling
@@ -227,7 +235,8 @@ static BOOL FBResolveInspectorVisibility(id<FBXCElementSnapshot> snapshot,
   for (id<FBXCElementSnapshot> child in snapshot.children) {
     @autoreleasepool {
       if (FBResolveInspectorVisibility(child, displaySnapshots, visibilityOverrides,
-                                      geometry, screenFrame, hasScreenFrame)) {
+                                      geometry, screenFrame, hasScreenFrame,
+                                      hasOffscreenAncestor || isOffscreen)) {
         hasVisibleChild = YES;
       }
     }
@@ -240,9 +249,11 @@ static BOOL FBResolveInspectorVisibility(id<FBXCElementSnapshot> snapshot,
     NSNumber *cachedVisibility = FBInspectorCachedVisibility(geometry.snapshot);
     if (nil != cachedVisibility) {
       isVisible = cachedVisibility.boolValue;
+    } else if (hasOffscreenAncestor || isOffscreen) {
+      isVisible = NO;
     } else if (hasVisibleChild) {
       isVisible = YES;
-    } else if (CGRectIsEmpty(geometry.wdFrame)) {
+    } else if (CGRectIsEmpty(frame)) {
       isVisible = NO;
     } else {
       isVisible = FBInspectorCheapVisibility(geometry, parentGeometry, screenFrame, hasScreenFrame);
@@ -352,7 +363,7 @@ static BOOL FBResolveInspectorVisibility(id<FBXCElementSnapshot> snapshot,
   BOOL hasScreenFrame = !CGRectIsEmpty(screenFrame) && !CGRectIsInfinite(screenFrame) && !CGRectIsNull(screenFrame);
   FBInspectorVisibilityOverrideMap *visibilityOverrides = FBInspectorVisibilityOverrides();
   FBResolveInspectorVisibility(snapshot, displaySnapshots, visibilityOverrides,
-                               nil, screenFrame, hasScreenFrame);
+                               nil, screenFrame, hasScreenFrame, NO);
   return [self.class dictionaryForElement:snapshot
                          displaySnapshots:displaySnapshots
                                 recursive:YES
