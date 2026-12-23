@@ -4,8 +4,8 @@ WDA Inspector 是由 WebDriverAgent 自己提供的网页版 UI 检查与交互�
 **交互**两种显式模式。iPad/iPhone 运行定制版 WDA 后，PC 浏览器访问 WDA 的 HTTP 地址即可看到
 当前前台应用的截图和控件树；默认的查看模式是只读的，移动鼠标高亮控件、点击后在右侧查看
 属性。切到交互模式后，可以用鼠标发送点按、滑动、长按，并通过操作栏输入文本或发送按键。
-页面 HTML、CSS、JavaScript 全部由 WDA 通过 HTTP 返回，不需要 Appium Inspector、额外 Web
-服务或浏览器插件。
+页面 HTML、CSS、JavaScript 全部由 WDA 通过 HTTP 返回，不需要额外 Web 服务、桌面客户端或
+浏览器插件。
 
 ![WDA Inspector 浏览器界面：左侧控件树、中间吸附截图与选中框、右侧控件属性](images/inspector-browser-preview.png)
 
@@ -14,8 +14,8 @@ WDA Inspector 是由 WebDriverAgent 自己提供的网页版 UI 检查与交互�
 > iPad 上当前前台应用。
 
 > **没有 Mac？** 如果只有 Windows、iPhone 和 iPad（iOS/iPadOS 18+、免费 Apple ID），参见
-> [Windows 无 Mac 云端构建、Sideloadly 签名和 Appium 启动说明](windows-without-mac.md)。
-> 该路径包含免费签名对嵌套 XCTest 包的限制，尚未在真机验证，请先阅读风险说明。
+> [Windows 无 Mac 云端构建、Sideloadly 签名和 go-ios 启动说明](windows-without-mac.md)。
+> 该路径已在 iPhone XR / iOS 18.6 上实测通过；仍请注意免费签名对嵌套 XCTest 包的限制。
 
 ## 工作方式
 
@@ -297,7 +297,7 @@ session 时用其 `activeApplication`，否则用当前前台 App）。坐标是
   `swipe` 的时长也必须是有限数字。
 - `text` 的目标没有键盘焦点时会返回错误；用 `x/y` 或先在设备上点按输入框以获得焦点。
 - 硬件键会检查设备是否报告对应按钮；`volume_up`、`volume_down` 等只有真机可用。
-- 动作接口按路由串行执行，与快照及 Appium 命令共用 WDA 路由队列。
+- 动作接口按路由串行执行，与快照及其他 WDA 路由共用队列。
 
 例如，直接调用动作接口：
 
@@ -373,7 +373,7 @@ npm run test:inspector
 | 刚改 UI 但浏览器仍是旧页面 | 重新运行 `node Scripts/build-inspector-assets.mjs`，重新编译安装 WDA；页面响应设置 `no-store`，普通刷新即可取新资产 |
 | Xcode 签名/安装失败 | 两个 target 的 Team 和 Bundle Identifier 是否已设置且唯一；iPad 是否打开开发者模式并信任电脑/开发者证书；必要时在 Xcode 重新登录 Apple ID 或注册设备 |
 
-这不是 Appium Inspector 的完整替代品：它支持鼠标点按、滑动、长按、输入文本和少量按键，
+这不是完整的桌面端自动化工具：它支持鼠标点按、滑动、长按、输入文本和少量按键，
 但不具备完整的 W3C 自动化、元素定位、录制或断言能力；展示的是**当前活动 App 的辅助功能
 快照**，不是整个 iPad 屏幕的所有像素内容，也不跨多窗口/多显示器合并树。交互模式发送的是
 真实触摸/文本/按键，可能改变 App 数据或触发后续流程，请仅在受控测试环境使用。
@@ -385,7 +385,5 @@ WDA 的 HTTP 接口本身没有登录认证，交互动作接口也沿用这一�
 
 ## 参考
 
-- Appium XCUITest Driver：[Run Preinstalled WebDriverAgentRunner](https://appium.github.io/appium-xcuitest-driver/latest/guides/run-preinstalled-wda/)
-  （Xcode 中选择 `WebDriverAgentRunner` Scheme 后执行 Product → Test 的官方步骤）
-- Appium XCUITest Driver：[Real Device Provisioning Profile](https://appium.github.io/appium-xcuitest-driver/latest/getting-started/provisioning-profile/)
-  （真机签名、Bundle Identifier 与 provisioning profile 说明）
+- [go-ios](https://github.com/danielpaulus/go-ios)：在 Windows/macOS/Linux 上启动已安装的
+  WDA，并提供 userspace 隧道和端口转发。

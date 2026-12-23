@@ -40,7 +40,7 @@ See [Installing on iPad and using WDA Inspector](docs/inspector.md) for signing,
 launch/persistence caveats, HTTP endpoints, limits, and developer notes.
 If you only have Windows, an iPhone, and an iPad, see
 [building and launching WDA without a Mac](docs/windows-without-mac.md). That route uses a
-GitHub Actions macOS runner, Sideloadly with a free Apple ID, and Appium on Windows; the free-ID
+GitHub Actions macOS runner, Sideloadly with a free Apple ID, and go-ios on Windows; the free-ID
 nested XCTest signing limitation is documented there.
 
 ## Multiple displays
