@@ -852,6 +852,308 @@ export function parseSnapshot(text) {
 }
 
 /* ========================================================================== */
+/* Device action helpers (pure)                                               */
+/* ========================================================================== */
+
+export const ACTION_ENDPOINTS = Object.freeze({
+  tap: '/inspector/api/tap',
+  longPress: '/inspector/api/longPress',
+  swipe: '/inspector/api/swipe',
+  text: '/inspector/api/text',
+  key: '/inspector/api/key',
+});
+
+export const ACTION_TEXT_MAX_LENGTH = 4096;
+export const TEXT_INPUT_TYPES = Object.freeze(['TextField', 'SecureTextField', 'SearchField', 'TextView', 'ComboBox']);
+export const GESTURE_HOLD_MS = 600;
+export const GESTURE_RIGHT_CLICK_HOLD_MS = 800;
+export const GESTURE_DRAG_THRESHOLD_PX = 8;
+export const MIN_SWIPE_DISTANCE_POINTS = 1;
+
+const TEXT_INPUT_TYPE_KEYS = new Map(TEXT_INPUT_TYPES.map((name) => [name.toLowerCase(), name]));
+
+function isScreenUsable(screen) {
+  return !!screen && Number.isFinite(screen.width) && Number.isFinite(screen.height) && screen.width > 0 && screen.height > 0;
+}
+
+function roundActionCoordinate(value) {
+  return Math.round(value * 100) / 100;
+}
+
+function clampActionDuration(seconds, min, max, fallback) {
+  const value = Number.isFinite(seconds) ? seconds : fallback;
+  const clamped = Math.min(Math.max(value, min), max);
+  return Math.round(clamped * 100) / 100;
+}
+
+/** Returns the canonical editable text-input type for a node, or null. */
+export function getTextInputType(node) {
+  if (!isRecord(node)) return null;
+  return TEXT_INPUT_TYPE_KEYS.get(normalizeTypeName(node.type)) || null;
+}
+
+/** True when the node is a visible editable text-input element. */
+export function isTextInputNode(node) {
+  return getTextInputType(node) !== null && isNodeVisible(node);
+}
+
+/** Centre of a node rect (or a plain rect) in logical points; null when unusable. */
+export function getNodeCenter(node) {
+  const rect = isRecord(node) && isRecord(node.rect) ? node.rect : node;
+  if (!isRecord(rect)) return null;
+  const {x, y, width, height} = rect;
+  if (![x, y, width, height].every((value) => typeof value === 'number' && Number.isFinite(value))) return null;
+  if (width <= 0 || height <= 0) return null;
+  return {x: x + width / 2, y: y + height / 2};
+}
+
+const EMPTY_TEXT_TARGET = Object.freeze({path: null, type: null, x: null, y: null});
+
+/**
+ * Resolve the text target for the current selection: the selected node itself
+ * when it is a visible editable text input, otherwise its nearest editable
+ * ancestor. A target is only usable when its centre lies inside the screen.
+ */
+export function resolveTextTarget(flatByPath, selectedPath, screen) {
+  let lookup = null;
+  if (flatByPath instanceof Map) lookup = flatByPath;
+  else if (Array.isArray(flatByPath)) lookup = new Map(flatByPath.map((flat) => [flat.path, flat]));
+  if (!lookup || typeof selectedPath !== 'string' || !selectedPath || !isScreenUsable(screen)) return {...EMPTY_TEXT_TARGET};
+  let path = selectedPath;
+  const seen = new Set();
+  while (path && !seen.has(path)) {
+    seen.add(path);
+    const flat = lookup.get(path);
+    if (!flat) break;
+    const node = flat.node || flat;
+    if (isTextInputNode(node)) {
+      const center = getNodeCenter(node);
+      if (center && center.x >= 0 && center.y >= 0 && center.x < screen.width && center.y < screen.height) {
+        return {path, type: getTextInputType(node), x: center.x, y: center.y};
+      }
+    }
+    const parentPath = typeof flat.parentPath === 'string' ? flat.parentPath : getParentPath(path);
+    if (!parentPath) break;
+    path = parentPath;
+  }
+  return {...EMPTY_TEXT_TARGET};
+}
+
+/** Map a client-pixel point over the screenshot to logical screen points. */
+export function clientPointToScreen(rect, screen, clientX, clientY) {
+  if (!isRecord(rect) || !isScreenUsable(screen)) return null;
+  const {left, top, width, height} = rect;
+  if (![left, top, width, height, clientX, clientY].every((value) => typeof value === 'number' && Number.isFinite(value))) return null;
+  if (width <= 0 || height <= 0) return null;
+  const x = ((clientX - left) / width) * screen.width;
+  const y = ((clientY - top) / height) * screen.height;
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+  return {x, y};
+}
+
+/** Clamp a logical point into the screen, optionally inset by `margin` points. */
+export function clampPointToScreen(point, screen, margin = 0) {
+  if (!isRecord(point) || !Number.isFinite(point.x) || !Number.isFinite(point.y) || !isScreenUsable(screen)) return null;
+  const inset = Number.isFinite(margin) ? Math.max(0, margin) : 0;
+  const marginX = Math.min(inset, screen.width / 2);
+  const marginY = Math.min(inset, screen.height / 2);
+  return {
+    x: Math.min(Math.max(point.x, marginX), screen.width - marginX),
+    y: Math.min(Math.max(point.y, marginY), screen.height - marginY),
+  };
+}
+
+/**
+ * Classify a completed left pointer gesture.
+ *  - moved past the drag threshold with a real swipe distance → "swipe"
+ *  - moved past the threshold but ended at (almost) the start → "none"
+ *  - held long enough without moving → "longPress"
+ *  - otherwise → "tap"
+ * Non-left buttons and already-fired holds never produce a release gesture.
+ */
+export function classifyPointerGesture({
+  button = 0,
+  movementPx = 0,
+  durationMs = 0,
+  holdFired = false,
+  swipeDistancePoints = 0,
+  dragThresholdPx = GESTURE_DRAG_THRESHOLD_PX,
+} = {}) {
+  if (button !== 0 || holdFired) return 'none';
+  if (![movementPx, durationMs, swipeDistancePoints, dragThresholdPx].every((value) => typeof value === 'number' && Number.isFinite(value))) return 'none';
+  const moved = Math.max(0, movementPx);
+  const elapsed = Math.max(0, durationMs);
+  if (moved >= Math.max(1, dragThresholdPx)) {
+    return swipeDistancePoints >= MIN_SWIPE_DISTANCE_POINTS ? 'swipe' : 'none';
+  }
+  return elapsed >= GESTURE_HOLD_MS ? 'longPress' : 'tap';
+}
+
+/**
+ * Build the exact request for a tap / long press / swipe in logical points.
+ * Returns null when the payload would violate the backend contract.
+ */
+export function buildGestureRequest(kind, {start, end = null, durationMs = null, screen = null} = {}) {
+  if (!isRecord(start) || typeof start.x !== 'number' || typeof start.y !== 'number' || !Number.isFinite(start.x) || !Number.isFinite(start.y)) return null;
+  const sx = roundActionCoordinate(start.x);
+  const sy = roundActionCoordinate(start.y);
+  const hasScreen = isScreenUsable(screen);
+  if (sx < 0 || sy < 0 || (hasScreen && (sx >= screen.width || sy >= screen.height))) return null;
+  if (kind === 'tap') {
+    return {kind, endpoint: ACTION_ENDPOINTS.tap, body: {x: sx, y: sy}, label: '点按'};
+  }
+  if (kind === 'longPress') {
+    const ms = Number.isFinite(durationMs) && durationMs > 0 ? durationMs : GESTURE_HOLD_MS;
+    const duration = clampActionDuration(ms / 1000, 0.1, 10, GESTURE_HOLD_MS / 1000);
+    return {kind, endpoint: ACTION_ENDPOINTS.longPress, body: {x: sx, y: sy, duration}, label: '长按'};
+  }
+  if (kind === 'swipe') {
+    if (!isRecord(end) || typeof end.x !== 'number' || typeof end.y !== 'number' || !Number.isFinite(end.x) || !Number.isFinite(end.y)) return null;
+    const ex = roundActionCoordinate(end.x);
+    const ey = roundActionCoordinate(end.y);
+    if (ex < 0 || ey < 0 || (hasScreen && (ex >= screen.width || ey >= screen.height))) return null;
+    const distance = Math.hypot(ex - sx, ey - sy);
+    if (distance < MIN_SWIPE_DISTANCE_POINTS) return null;
+    let duration;
+    if (typeof durationMs === 'number' && Number.isFinite(durationMs) && durationMs >= 0) {
+      duration = clampActionDuration(durationMs / 1000, 0.05, 10, 0.3);
+    } else {
+      duration = clampActionDuration(distance / 600, 0.2, 1.2, 0.3);
+    }
+    return {kind, endpoint: ACTION_ENDPOINTS.swipe, body: {fromX: sx, fromY: sy, toX: ex, toY: ey, duration}, label: '滑动'};
+  }
+  return null;
+}
+
+const ACTION_KEY_ALIASES = new Map([
+  ['home', 'home'],
+  ['volumeup', 'volume_up'],
+  ['volumedown', 'volume_down'],
+  ['action', 'action'],
+  ['camera', 'camera'],
+  ['lock', 'lock'],
+  ['power', 'lock'],
+  ['unlock', 'unlock'],
+  ['enter', 'enter'],
+  ['return', 'enter'],
+  ['delete', 'delete'],
+  ['del', 'delete'],
+  ['backspace', 'delete'],
+  ['tab', 'tab'],
+  ['escape', 'escape'],
+  ['esc', 'escape'],
+]);
+
+const ACTION_KEY_LABELS = Object.freeze({
+  home: 'Home',
+  volume_up: '音量 +',
+  volume_down: '音量 −',
+  enter: '回车',
+  delete: '删除',
+  action: '操作键',
+  camera: '相机键',
+  lock: '锁屏',
+  unlock: '解锁',
+  tab: 'Tab',
+  escape: 'Esc',
+});
+
+/** Normalise a key name or alias to the backend's canonical form. */
+export function normalizeActionKey(key) {
+  if (typeof key !== 'string') return null;
+  const compact = key.trim().toLowerCase().replace(/[\s_-]+/g, '');
+  if (!compact) return null;
+  return ACTION_KEY_ALIASES.get(compact) || null;
+}
+
+/** Build the /key request for a key name or alias. */
+export function buildKeyAction(key) {
+  const canonical = normalizeActionKey(key);
+  if (!canonical) {
+    return {
+      ok: false,
+      error: '不支持的按键；支持：home、volume_up / volume_down、enter、delete（以及 tab、escape、lock、unlock、action、camera）',
+    };
+  }
+  return {ok: true, endpoint: ACTION_ENDPOINTS.key, body: {key: canonical}, label: ACTION_KEY_LABELS[canonical] || canonical};
+}
+
+/** Validate and build the /text request body for the current UI values. */
+export function validateTextAction({text, clear = false, target = null, screen = null} = {}) {
+  if (typeof text !== 'string') return {ok: false, error: '文本必须是字符串'};
+  if (typeof clear !== 'boolean') return {ok: false, error: '“先清空”选项必须是布尔值'};
+  if (text.length > ACTION_TEXT_MAX_LENGTH) return {ok: false, error: `文本过长（最多 ${ACTION_TEXT_MAX_LENGTH} 个 UTF-16 码元）`};
+  if (text.length === 0 && !clear) return {ok: false, error: '请输入要发送的文本；仅勾选“先清空”时可以发送空文本'};
+  const body = {text, clear};
+  let targeted = false;
+  if (target !== null && target !== undefined) {
+    if (!isRecord(target)) return {ok: false, error: '文本目标无效'};
+    const hasX = target.x !== null && target.x !== undefined;
+    const hasY = target.y !== null && target.y !== undefined;
+    if (hasX !== hasY) return {ok: false, error: '文本目标坐标必须同时提供 x 和 y'};
+    if (hasX) {
+      if (typeof target.x !== 'number' || typeof target.y !== 'number' || !Number.isFinite(target.x) || !Number.isFinite(target.y)) {
+        return {ok: false, error: '文本目标坐标必须是有限数字'};
+      }
+      if (!isScreenUsable(screen)) return {ok: false, error: '缺少有效的屏幕尺寸，无法定位文本目标'};
+      const x = roundActionCoordinate(target.x);
+      const y = roundActionCoordinate(target.y);
+      if (x < 0 || y < 0 || x >= screen.width || y >= screen.height) return {ok: false, error: '文本目标超出屏幕范围'};
+      body.x = x;
+      body.y = y;
+      targeted = true;
+    }
+  }
+  return {ok: true, body, targeted};
+}
+
+/**
+ * Parse a POST /inspector/api/* response the same way the snapshot loader
+ * does: success needs HTTP ok + JSON `ok:true`; WDA error payloads are
+ * unwrapped; non-JSON HTTP failures never echo the response body.
+ */
+export function parseActionResponse({ok = false, status = 0, statusText = '', text = '', fallback = '操作失败'} = {}) {
+  let payload = null;
+  let parsed = false;
+  if (typeof text === 'string' && text.trim() !== '') {
+    try {
+      payload = JSON.parse(text);
+      parsed = true;
+    } catch {
+      parsed = false;
+    }
+  }
+  if (ok !== true) {
+    const description = typeof status === 'number' && status > 0
+      ? `HTTP ${status}${typeof statusText === 'string' && statusText.trim() !== '' ? ` ${statusText.trim()}` : ''}`
+      : '';
+    const base = description ? `${fallback}（${description}）` : fallback;
+    return {ok: false, message: parsed ? extractErrorMessage(payload, base) : base};
+  }
+  if (!parsed) return {ok: false, message: '操作响应不是有效的 JSON'};
+  if (!isRecord(payload) || payload.ok !== true) {
+    return {ok: false, message: extractErrorMessage(payload, `${fallback}：服务未确认操作成功`)};
+  }
+  return {ok: true, payload};
+}
+
+/** Remove echoed user input (if any) from an error message before display. */
+export function redactSensitiveText(message, sensitive) {
+  const text = typeof message === 'string' ? message : '';
+  if (!text || typeof sensitive !== 'string' || sensitive.length === 0) return text;
+  return text.split(sensitive).join('•••');
+}
+
+/**
+ * Device action controls (text, clear, send, keys) are only usable in
+ * interaction mode, with a usable snapshot and no action in flight. Viewing
+ * mode is strictly read-only.
+ */
+export function canUseActionControls({mode, usable, busy = false} = {}) {
+  return mode === 'operate' && usable === true && busy !== true;
+}
+
+/* ========================================================================== */
 /* DOM application                                                            */
 /* ========================================================================== */
 
@@ -860,10 +1162,12 @@ let els = null;
 let fetchImpl = null;
 let requestTimeoutMs = REQUEST_TIMEOUT_MS;
 let inFlight = false;
+let refreshQueued = false;
 let requestSequence = 0;
 let autoTimer = null;
 let treeWindowFrame = 0;
 let stageLayoutFrame = 0;
+let postActionRefreshTimer = null;
 
 const state = {
   initialized: false,
@@ -898,6 +1202,9 @@ const state = {
   lastDetailsPath: null,
   copyResetTimer: null,
   toastTimer: null,
+  mode: 'inspect',
+  action: {inFlight: null, last: null},
+  gesture: null,
 };
 
 const ELEMENT_IDS = {
@@ -941,6 +1248,7 @@ const ELEMENT_IDS = {
   treeEmptyClear: 'tree-empty-clear',
   treeSpacer: 'tree-spacer',
   treeRows: 'tree-rows',
+  stagePanel: 'stage-panel',
   stageMeta: 'stage-meta',
   pointerCoords: 'pointer-coords',
   zoomOut: 'zoom-out',
@@ -962,6 +1270,29 @@ const ELEMENT_IDS = {
   stageStateText: 'stage-state-text',
   stageRetry: 'stage-retry',
   stageNote: 'stage-note',
+  stageHint: 'stage-hint',
+  stageModeBadge: 'stage-mode-badge',
+  stageBusy: 'stage-busy',
+  stageBusyText: 'stage-busy-text',
+  gestureOrigin: 'gesture-origin',
+  gestureLine: 'gesture-line',
+  actionBar: 'action-bar',
+  modeInspect: 'mode-inspect',
+  modeOperate: 'mode-operate',
+  actionText: 'action-text',
+  actionClear: 'action-clear',
+  actionSendText: 'action-send-text',
+  actionSendIcon: 'action-send-icon',
+  actionSendLabel: 'action-send-label',
+  actionTarget: 'action-target',
+  actionStatus: 'action-status',
+  actionStatusText: 'action-status-text',
+  textActionForm: 'text-action-form',
+  keyHome: 'key-home',
+  keyVolumeUp: 'key-volume-up',
+  keyVolumeDown: 'key-volume-down',
+  keyEnter: 'key-enter',
+  keyDelete: 'key-delete',
   copyBtn: 'copy-json',
   copyLabel: 'copy-label',
   copyIconUse: 'copy-icon-use',
@@ -1035,10 +1366,6 @@ function formatDateTime(ms) {
   return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${formatClockTime(ms)}`;
 }
 
-function isScreenUsable(screen) {
-  return !!screen && Number.isFinite(screen.width) && Number.isFinite(screen.height) && screen.width > 0 && screen.height > 0;
-}
-
 /* -------------------------------------------------------------------------- */
 /* Public lifecycle                                                           */
 /* -------------------------------------------------------------------------- */
@@ -1048,6 +1375,15 @@ function getPublicApi() {
     refresh: () => refresh({reason: 'api'}),
     getSnapshot: () => state.snapshot,
     getSelectedPath: () => state.selectedPath,
+    getMode: () => state.mode,
+    setMode: (mode) => setMode(mode),
+    getTextTarget: () => currentTextTarget(),
+    getActionState: () => ({
+      mode: state.mode,
+      busy: isActionBusy(),
+      inFlight: state.action.inFlight ? {...state.action.inFlight} : null,
+      last: state.action.last ? {...state.action.last} : null,
+    }),
   };
 }
 
@@ -1061,12 +1397,15 @@ export function initInspector(options = {}) {
   fetchImpl = typeof options.fetchImpl === 'function' ? options.fetchImpl : (url, init) => fetch(url, init);
   requestTimeoutMs = Number.isFinite(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : REQUEST_TIMEOUT_MS;
   els = collectElements();
+  els.keyButtons = [els.keyHome, els.keyVolumeUp, els.keyVolumeDown, els.keyEnter, els.keyDelete];
   state.initialized = true;
   state.autoRefreshMs = Number(els.autoRefresh.value) || 0;
   state.hideInvisible = els.hideInvisible.checked === true;
   syncSearchControls();
+  applyModeUI();
   bindEvents();
   setupResizeObservers();
+  updateActionUI();
   refresh({reason: 'initial'});
   return getPublicApi();
 }
@@ -1273,8 +1612,15 @@ function describeFailure(error) {
 }
 
 async function refresh({reason = 'manual'} = {}) {
-  if (inFlight) return;
+  if (inFlight) {
+    // A request is already running. Remember that another snapshot is wanted so
+    // a fresh one is fetched as soon as the current request settles (this is how
+    // a post-action refresh survives concurrent manual/auto refreshes).
+    refreshQueued = true;
+    return;
+  }
   inFlight = true;
+  refreshQueued = false;
   state.loading = true;
   const sequence = ++requestSequence;
   updateLoadingUI();
@@ -1302,6 +1648,10 @@ async function refresh({reason = 'manual'} = {}) {
       renderTopbar();
       renderErrorBanner();
       renderStageState();
+      if (refreshQueued) {
+        refreshQueued = false;
+        void refresh({reason: 'queued'});
+      }
     }
   }
 }
@@ -2412,6 +2762,525 @@ function renderAll() {
   renderDetails();
   updateOverlay();
   updatePointerCoords();
+  updateActionUI();
+}
+
+/* -------------------------------------------------------------------------- */
+/* Device actions: mode switch, action bar, gestures                          */
+/* -------------------------------------------------------------------------- */
+
+const ACTION_TIMEOUT_MS = 25000;
+const TEXT_ACTION_TIMEOUT_MS = 90000;
+const ACTION_SETTLE_MS = 350;
+
+function isSnapshotUsable() {
+  return !!(state.snapshot && isScreenUsable(state.snapshot.screen));
+}
+
+function isActionBusy() {
+  return !!(state.action && state.action.inFlight);
+}
+
+function currentTextTarget() {
+  return resolveTextTarget(state.flatByPath, state.selectedPath, state.snapshot ? state.snapshot.screen : null);
+}
+
+function applyModeUI() {
+  if (!els) return;
+  const operate = state.mode === 'operate';
+  els.modeInspect.setAttribute('aria-pressed', operate ? 'false' : 'true');
+  els.modeOperate.setAttribute('aria-pressed', operate ? 'true' : 'false');
+  els.stagePanel.dataset.mode = state.mode;
+  els.stageHint.textContent = operate
+    ? '交互模式 · 单击点按 · 拖动滑动 · 长按 0.6s · 右键长按 0.8s'
+    : '查看模式 · 悬停预览 · 点击选中 · 空白取消';
+  els.stageModeBadge.hidden = !operate;
+}
+
+function setMode(nextMode, {announce = true} = {}) {
+  const mode = nextMode === 'operate' ? 'operate' : 'inspect';
+  if (mode === state.mode) return;
+  cancelActiveGesture();
+  state.mode = mode;
+  state.action.last = null;
+  if (mode === 'operate' && state.hoverSource === 'canvas') {
+    state.hoverPath = null;
+    state.hoverSource = null;
+    updateOverlay();
+  }
+  applyModeUI();
+  updateActionUI();
+  if (announce) {
+    showToast(mode === 'operate'
+      ? '已进入交互模式：鼠标手势会发送到设备'
+      : '已进入查看模式：仅浏览与选择控件', 'info', 2600);
+  }
+}
+
+function updateActionTargetUI() {
+  if (!els) return;
+  const target = currentTextTarget();
+  if (target.path) {
+    const flat = state.flatByPath.get(target.path);
+    const summary = flat && flat.node ? getNodeSummary(flat.node) : '';
+    els.actionTarget.textContent = `文本目标：${target.type}${summary ? ` · ${summary}` : ''}（发送时点按控件中心）`;
+    els.actionTarget.title = `已选中可输入控件 #${target.path}：发送文本前会先点按 ${target.type} 中心 (${formatNumber(target.x)}, ${formatNumber(target.y)})。`;
+    els.actionTarget.dataset.targeted = 'true';
+  } else {
+    els.actionTarget.textContent = '文本目标：当前焦点（选中可输入控件可自动定位）';
+    els.actionTarget.title = '未选中可输入控件：文本会发送到设备当前聚焦的输入框。可在查看模式点击或从层级树选中 TextField / TextView 等可输入控件，发送时会先点按该控件中心。';
+    els.actionTarget.dataset.targeted = 'false';
+  }
+}
+
+function renderActionStatus() {
+  if (!els) return;
+  const active = state.action.inFlight;
+  const last = state.action.last;
+  let tone = 'idle';
+  let text = '等待快照';
+  if (active) {
+    tone = 'busy';
+    text = `正在${active.description}…`;
+  } else if (state.mode !== 'operate') {
+    tone = 'idle';
+    text = '查看模式（只读）';
+  } else if (last && last.message) {
+    tone = last.tone || 'idle';
+    text = last.message;
+  } else if (isSnapshotUsable()) {
+    tone = 'idle';
+    text = '就绪';
+  }
+  els.actionStatus.dataset.tone = tone;
+  els.actionStatusText.textContent = text;
+  els.actionStatus.title = text;
+}
+
+function updateActionUI() {
+  if (!els) return;
+  const usable = isSnapshotUsable();
+  const busy = isActionBusy();
+  const enabled = canUseActionControls({mode: state.mode, usable, busy});
+  els.actionText.disabled = !enabled;
+  els.actionClear.disabled = !enabled;
+  els.actionSendText.disabled = !enabled;
+  for (const button of els.keyButtons) button.disabled = !enabled;
+  els.actionBar.dataset.enabled = enabled ? 'true' : 'false';
+  els.actionBar.dataset.busy = busy ? 'true' : 'false';
+  const active = state.action.inFlight;
+  for (const button of [els.actionSendText, ...els.keyButtons]) {
+    const activeButton = !!active && active.buttonId === button.id;
+    button.classList.toggle('is-busy', activeButton);
+    if (activeButton) button.setAttribute('aria-busy', 'true');
+    else button.removeAttribute('aria-busy');
+  }
+  const sendBusy = !!active && active.buttonId === els.actionSendText.id;
+  els.actionSendLabel.textContent = sendBusy ? '发送中…' : '发送';
+  els.actionSendIcon.setAttribute('href', sendBusy ? '#i-refresh' : '#i-send');
+  els.stageBusy.hidden = !busy;
+  els.stageBusyText.textContent = busy && active ? `正在${active.description}…` : '正在操作…';
+  els.stagePanel.dataset.busy = busy ? 'true' : 'false';
+  updateActionTargetUI();
+  renderActionStatus();
+}
+
+function reportActionValidationError(message) {
+  state.action.last = {tone: 'error', message};
+  updateActionUI();
+  showToast(message, 'error', 4200);
+}
+
+async function postAction(endpoint, body, timeoutMs = ACTION_TIMEOUT_MS) {
+  const controller = new AbortController();
+  let timer = null;
+  const seconds = Math.max(1, Math.round(timeoutMs / 1000));
+  const timeoutMessage = `操作超时（${seconds} 秒），设备可能正忙，请稍后重试`;
+  const work = (async () => {
+    let response;
+    try {
+      response = await fetchImpl(endpoint, {
+        method: 'POST',
+        cache: 'no-store',
+        credentials: 'same-origin',
+        headers: {'Content-Type': 'application/json', Accept: 'application/json'},
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+    } catch {
+      if (controller.signal.aborted) return {ok: false, message: timeoutMessage};
+      return {ok: false, message: '无法连接到 WebDriverAgent，请检查网络后重试'};
+    }
+    let text;
+    try {
+      text = await response.text();
+    } catch {
+      if (controller.signal.aborted) return {ok: false, message: timeoutMessage};
+      return {ok: false, message: '读取操作响应失败，连接可能已中断'};
+    }
+    return parseActionResponse({
+      ok: response.ok === true,
+      status: response.status,
+      statusText: response.statusText,
+      text,
+      fallback: '操作失败',
+    });
+  })();
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(() => {
+      try {
+        controller.abort();
+      } catch {
+        // ignore abort failures
+      }
+      resolve({ok: false, message: timeoutMessage});
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([work, timeout]);
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}
+
+function schedulePostActionRefresh() {
+  if (postActionRefreshTimer !== null) clearTimeout(postActionRefreshTimer);
+  postActionRefreshTimer = setTimeout(() => {
+    postActionRefreshTimer = null;
+    if (!state.initialized) return;
+    refresh({reason: 'action'});
+  }, ACTION_SETTLE_MS);
+}
+
+async function executeAction({
+  kind,
+  description,
+  buttonId = null,
+  endpoint,
+  body,
+  timeoutMs = ACTION_TIMEOUT_MS,
+  successMessage,
+  onSuccess = null,
+  sensitive = '',
+}) {
+  if (state.mode !== 'operate' || state.action.inFlight) return false;
+  state.action.inFlight = {kind, description, buttonId};
+  state.action.last = null;
+  updateActionUI();
+  let succeeded = false;
+  try {
+    const result = await postAction(endpoint, body, timeoutMs);
+    if (!result.ok) throw new Error(result.message || '操作失败，请重试');
+    if (onSuccess) onSuccess(result.payload);
+    const message = typeof successMessage === 'function' ? successMessage(result.payload) : (successMessage || '操作成功');
+    state.action.last = {tone: 'success', message};
+    showToast(message, 'success', 2800);
+    succeeded = true;
+    schedulePostActionRefresh();
+  } catch (error) {
+    let message = error && typeof error.message === 'string' && error.message.trim() !== '' ? error.message : '操作失败，请重试';
+    message = redactSensitiveText(message, sensitive);
+    state.action.last = {tone: 'error', message};
+    showToast(`操作失败：${message}`, 'error', 5200);
+  } finally {
+    state.action.inFlight = null;
+    updateActionUI();
+  }
+  return succeeded;
+}
+
+function performGesture(request) {
+  if (state.mode !== 'operate' || !request || state.action.inFlight) return;
+  const body = request.body;
+  let description = request.label;
+  let successMessage = `已${request.label}`;
+  if (request.kind === 'tap') {
+    description = `点按 (${formatNumber(body.x)}, ${formatNumber(body.y)})`;
+    successMessage = `已点按 (${formatNumber(body.x)}, ${formatNumber(body.y)})`;
+  } else if (request.kind === 'longPress') {
+    description = `长按 (${formatNumber(body.x)}, ${formatNumber(body.y)})`;
+    successMessage = `已长按 (${formatNumber(body.x)}, ${formatNumber(body.y)})`;
+  } else if (request.kind === 'swipe') {
+    description = '滑动';
+    successMessage = `已滑动 (${formatNumber(body.fromX)}, ${formatNumber(body.fromY)}) → (${formatNumber(body.toX)}, ${formatNumber(body.toY)})`;
+  }
+  void executeAction({kind: request.kind, description, endpoint: request.endpoint, body, successMessage});
+}
+
+function handleKeyClick(event) {
+  const button = event.currentTarget;
+  if (!button || !(button instanceof Element)) return;
+  if (state.mode !== 'operate') {
+    showToast('当前为查看模式（只读），请切换到交互模式后再发送按键', 'info', 2600);
+    return;
+  }
+  if (state.action.inFlight) return;
+  if (!isSnapshotUsable()) {
+    showToast('快照尚未就绪，暂不能发送按键', 'info', 2400);
+    return;
+  }
+  const request = buildKeyAction(button.dataset.actionKey || '');
+  if (!request.ok) {
+    reportActionValidationError(request.error);
+    return;
+  }
+  void executeAction({
+    kind: 'key',
+    description: `发送按键 ${request.label}`,
+    buttonId: button.id,
+    endpoint: request.endpoint,
+    body: request.body,
+    successMessage: `已发送按键：${request.label}`,
+  });
+}
+
+function handleTextSubmit(event) {
+  if (event) event.preventDefault();
+  if (state.mode !== 'operate') {
+    showToast('当前为查看模式（只读），请切换到交互模式后再发送文本', 'info', 2600);
+    return;
+  }
+  if (state.action.inFlight) return;
+  if (!isSnapshotUsable()) {
+    showToast('快照尚未就绪，暂不能发送文本', 'info', 2400);
+    return;
+  }
+  const text = els.actionText.value;
+  const clear = els.actionClear.checked === true;
+  const target = currentTextTarget();
+  const screen = state.snapshot.screen;
+  const validation = validateTextAction({
+    text,
+    clear,
+    target: target.path ? {x: target.x, y: target.y} : null,
+    screen,
+  });
+  if (!validation.ok) {
+    reportActionValidationError(validation.error);
+    try {
+      els.actionText.focus({preventScroll: true});
+    } catch {
+      // ignore focus problems
+    }
+    return;
+  }
+  const characterCount = text.length;
+  const targetType = target.path ? target.type : null;
+  const formHadFocus = document.activeElement === els.actionText
+    || document.activeElement === els.actionSendText
+    || document.activeElement === els.actionClear;
+  void executeAction({
+    kind: 'text',
+    description: '发送文本',
+    buttonId: els.actionSendText.id,
+    endpoint: ACTION_ENDPOINTS.text,
+    body: validation.body,
+    timeoutMs: TEXT_ACTION_TIMEOUT_MS,
+    sensitive: text,
+    successMessage: (payload) => {
+      const length = payload && Number.isFinite(payload.textLength) ? payload.textLength : characterCount;
+      const clearApplied = payload && typeof payload.clear === 'boolean' ? payload.clear : clear;
+      let message;
+      if (clearApplied) message = length > 0 ? `已清空并输入 ${length} 个字符` : '已清空输入框';
+      else message = `已输入 ${length} 个字符`;
+      if (targetType) message += ` · 目标 ${targetType}`;
+      return message;
+    },
+    onSuccess: () => {
+      els.actionText.value = '';
+    },
+  }).then(() => {
+    if (!formHadFocus || !els || els.actionText.disabled) return;
+    const activeNow = document.activeElement;
+    if (activeNow && activeNow !== document.body && activeNow !== els.actionText) return;
+    try {
+      els.actionText.focus({preventScroll: true});
+    } catch {
+      // ignore focus problems
+    }
+  });
+}
+
+function nowMs() {
+  return typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now();
+}
+
+function hideGestureGhost() {
+  if (!els) return;
+  els.gestureOrigin.hidden = true;
+  els.gestureLine.hidden = true;
+  els.gestureOrigin.style.left = '';
+  els.gestureOrigin.style.top = '';
+  els.gestureLine.style.left = '';
+  els.gestureLine.style.top = '';
+  els.gestureLine.style.width = '0px';
+  els.gestureLine.style.transform = '';
+}
+
+function showGestureOrigin(event) {
+  if (!els) return;
+  const overlayRect = els.overlay.getBoundingClientRect();
+  if (!(overlayRect.width > 0 && overlayRect.height > 0)) return;
+  els.gestureOrigin.style.left = `${event.clientX - overlayRect.left}px`;
+  els.gestureOrigin.style.top = `${event.clientY - overlayRect.top}px`;
+  els.gestureOrigin.hidden = false;
+  els.gestureLine.hidden = true;
+}
+
+function updateGestureLine(event, gesture) {
+  if (!els) return;
+  const overlayRect = els.overlay.getBoundingClientRect();
+  if (!(overlayRect.width > 0 && overlayRect.height > 0)) return;
+  const startX = gesture.startClientX - overlayRect.left;
+  const startY = gesture.startClientY - overlayRect.top;
+  const endX = event.clientX - overlayRect.left;
+  const endY = event.clientY - overlayRect.top;
+  els.gestureLine.style.left = `${startX}px`;
+  els.gestureLine.style.top = `${startY}px`;
+  els.gestureLine.style.width = `${Math.max(0, Math.hypot(endX - startX, endY - startY))}px`;
+  els.gestureLine.style.transform = `rotate(${Math.atan2(endY - startY, endX - startX)}rad)`;
+  els.gestureLine.hidden = false;
+  els.gestureOrigin.hidden = false;
+}
+
+function clearGestureTimer(gesture) {
+  if (gesture && gesture.timer !== null) {
+    clearTimeout(gesture.timer);
+    gesture.timer = null;
+  }
+}
+
+function releaseGestureCapture(gesture) {
+  if (!gesture || !gesture.capture) return;
+  gesture.capture = false;
+  try {
+    if (els.screenWrap.hasPointerCapture(gesture.pointerId)) els.screenWrap.releasePointerCapture(gesture.pointerId);
+  } catch {
+    // Pointer capture may already be gone (pointercancel / lostpointercapture).
+  }
+}
+
+function cancelActiveGesture() {
+  const gesture = state.gesture;
+  state.gesture = null;
+  if (gesture) {
+    clearGestureTimer(gesture);
+    releaseGestureCapture(gesture);
+  }
+  hideGestureGhost();
+}
+
+function handleGestureHold(gesture) {
+  if (state.gesture !== gesture || gesture.holdFired) return;
+  gesture.holdFired = true;
+  clearGestureTimer(gesture);
+  state.gesture = null;
+  releaseGestureCapture(gesture);
+  hideGestureGhost();
+  if (state.mode !== 'operate' || !isStageReady() || state.action.inFlight) return;
+  const screen = state.snapshot ? state.snapshot.screen : null;
+  const request = buildGestureRequest('longPress', {start: gesture.start, durationMs: GESTURE_HOLD_MS, screen});
+  if (request) performGesture(request);
+}
+
+function handleScreenPointerDown(event) {
+  if (state.mode !== 'operate' || !isStageReady()) return;
+  if (event.button === 2) {
+    // Right click: long press for ~0.8s at the clicked logical point.
+    event.preventDefault();
+    if (state.action.inFlight || state.gesture) return;
+    const point = eventToLogicalPoint(event);
+    if (!point) return;
+    const request = buildGestureRequest('longPress', {
+      start: point,
+      durationMs: GESTURE_RIGHT_CLICK_HOLD_MS,
+      screen: state.snapshot.screen,
+    });
+    if (request) performGesture(request);
+    return;
+  }
+  if (event.button !== 0 || event.isPrimary === false) return;
+  if (state.action.inFlight || state.gesture) return;
+  const point = eventToLogicalPoint(event);
+  if (!point) return;
+  event.preventDefault();
+  const gesture = {
+    pointerId: event.pointerId,
+    start: point,
+    startClientX: event.clientX,
+    startClientY: event.clientY,
+    startedAt: nowMs(),
+    maxMovementPx: 0,
+    holdFired: false,
+    timer: null,
+    capture: false,
+  };
+  state.gesture = gesture;
+  try {
+    els.screenWrap.setPointerCapture(event.pointerId);
+    gesture.capture = true;
+  } catch {
+    gesture.capture = false;
+  }
+  showGestureOrigin(event);
+  gesture.timer = setTimeout(() => handleGestureHold(gesture), GESTURE_HOLD_MS);
+}
+
+function handleScreenPointerMove(event) {
+  const gesture = state.gesture;
+  if (!gesture || gesture.pointerId !== event.pointerId || gesture.holdFired) return;
+  const movementPx = Math.hypot(event.clientX - gesture.startClientX, event.clientY - gesture.startClientY);
+  if (movementPx > gesture.maxMovementPx) gesture.maxMovementPx = movementPx;
+  if (movementPx >= GESTURE_DRAG_THRESHOLD_PX) clearGestureTimer(gesture);
+  if (gesture.maxMovementPx >= GESTURE_DRAG_THRESHOLD_PX) updateGestureLine(event, gesture);
+}
+
+function handleScreenPointerUp(event) {
+  const gesture = state.gesture;
+  if (!gesture || gesture.pointerId !== event.pointerId) return;
+  state.gesture = null;
+  clearGestureTimer(gesture);
+  const elapsed = Math.max(0, nowMs() - gesture.startedAt);
+  const screen = state.snapshot ? state.snapshot.screen : null;
+  let end = null;
+  if (isScreenUsable(screen)) {
+    const rect = els.screenWrap.getBoundingClientRect();
+    const rawEnd = clientPointToScreen(rect, screen, event.clientX, event.clientY);
+    end = rawEnd ? clampPointToScreen(rawEnd, screen, 1) : null;
+  }
+  const swipeDistance = end ? Math.hypot(end.x - gesture.start.x, end.y - gesture.start.y) : 0;
+  const kind = classifyPointerGesture({
+    button: event.button,
+    movementPx: gesture.maxMovementPx,
+    durationMs: elapsed,
+    holdFired: gesture.holdFired,
+    swipeDistancePoints: swipeDistance,
+  });
+  releaseGestureCapture(gesture);
+  hideGestureGhost();
+  if (state.mode !== 'operate' || gesture.holdFired || kind === 'none' || state.action.inFlight) return;
+  const request = buildGestureRequest(kind, {
+    start: gesture.start,
+    end: kind === 'swipe' ? end : null,
+    durationMs: kind === 'longPress' ? GESTURE_HOLD_MS : elapsed,
+    screen,
+  });
+  if (request) performGesture(request);
+}
+
+function handleScreenPointerCancel(event) {
+  const gesture = state.gesture;
+  if (!gesture) return;
+  if (event && event.pointerId !== undefined && event.pointerId !== gesture.pointerId) return;
+  cancelActiveGesture();
+}
+
+function handleScreenContextMenu(event) {
+  if (state.mode === 'operate') event.preventDefault();
+}
+
+function handleWindowBlur() {
+  if (state.gesture) cancelActiveGesture();
 }
 
 /* -------------------------------------------------------------------------- */
@@ -2430,13 +3299,11 @@ function updatePointerCoords() {
 function eventToLogicalPoint(event) {
   if (!state.snapshot || !isScreenUsable(state.snapshot.screen)) return null;
   const rect = els.screenWrap.getBoundingClientRect();
-  if (!(rect.width > 0 && rect.height > 0)) return null;
   const screen = state.snapshot.screen;
-  const x = ((event.clientX - rect.left) / rect.width) * screen.width;
-  const y = ((event.clientY - rect.top) / rect.height) * screen.height;
-  if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
-  if (x < 0 || y < 0 || x >= screen.width || y >= screen.height) return null;
-  return {x, y};
+  const point = clientPointToScreen(rect, screen, event.clientX, event.clientY);
+  if (!point) return null;
+  if (point.x < 0 || point.y < 0 || point.x >= screen.width || point.y >= screen.height) return null;
+  return point;
 }
 
 function findCanvasControl(x, y, screen) {
@@ -2464,6 +3331,16 @@ function handleScreenMouseMove(event) {
   state.pointer.y = point.y;
   state.pointer.inBounds = true;
   updatePointerCoords();
+  if (state.mode !== 'inspect') {
+    // Operate mode keeps hover quiet: only the persistent selection highlight
+    // stays visible while the pointer is used for device gestures.
+    if (state.hoverSource === 'canvas') {
+      state.hoverPath = null;
+      state.hoverSource = null;
+      updateOverlay();
+    }
+    return;
+  }
   const hit = findCanvasControl(point.x, point.y, state.snapshot.screen);
   const nextPath = hit ? hit.path : null;
   const nextSource = hit ? 'canvas' : null;
@@ -2496,10 +3373,11 @@ function clearSelection() {
   renderTree();
   renderDetails();
   updateOverlay();
+  updateActionUI();
 }
 
 function handleScreenClick(event) {
-  if (event.button !== 0 || !isStageReady()) return;
+  if (state.mode !== 'inspect' || event.button !== 0 || !isStageReady()) return;
   const point = eventToLogicalPoint(event);
   if (!point) return;
   const hit = findCanvasControl(point.x, point.y, state.snapshot.screen);
@@ -2607,6 +3485,7 @@ function selectNode(path, {source = 'tree', focusTree = false, clearSearch: shou
   renderTree();
   renderDetails();
   updateOverlay();
+  updateActionUI();
   scrollTreeToPath(path, {focus: focusTree});
 }
 
@@ -2970,11 +3849,24 @@ function bindEvents() {
   els.screenWrap.addEventListener('mousemove', handleScreenMouseMove);
   els.screenWrap.addEventListener('mouseleave', handleScreenMouseLeave);
   els.screenWrap.addEventListener('click', handleScreenClick);
+  els.screenWrap.addEventListener('pointerdown', handleScreenPointerDown);
+  els.screenWrap.addEventListener('pointermove', handleScreenPointerMove);
+  els.screenWrap.addEventListener('pointerup', handleScreenPointerUp);
+  els.screenWrap.addEventListener('pointercancel', handleScreenPointerCancel);
+  els.screenWrap.addEventListener('lostpointercapture', handleScreenPointerCancel);
+  els.screenWrap.addEventListener('contextmenu', handleScreenContextMenu);
+  els.modeInspect.addEventListener('click', () => setMode('inspect'));
+  els.modeOperate.addEventListener('click', () => setMode('operate'));
+  els.textActionForm.addEventListener('submit', handleTextSubmit);
+  for (const button of els.keyButtons) {
+    button.addEventListener('click', handleKeyClick);
+  }
   els.stageScroll.addEventListener('click', handleStageBackgroundClick);
   els.screenshot.addEventListener('load', handleScreenshotLoad);
   els.screenshot.addEventListener('error', handleScreenshotError);
   document.addEventListener('keydown', handleGlobalKeyDown);
   window.addEventListener('resize', handleWindowResize);
+  window.addEventListener('blur', handleWindowBlur);
 }
 
 /* -------------------------------------------------------------------------- */

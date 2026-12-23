@@ -1,14 +1,17 @@
-# WDA Inspector：iPad 内置网页版 UI 检查器
+# WDA Inspector：iPad/iPhone 内置网页版 UI 检查与交互面板
 
-WDA Inspector 是由 WebDriverAgent 自己提供的只读 UI 检查页面。iPad 运行定制版 WDA 后，
-PC 浏览器访问 WDA 的 HTTP 地址即可看到当前前台应用的截图和控件树；移动鼠标高亮控件，
-点击后可在右侧查看属性。页面 HTML、CSS、JavaScript 全部由 WDA 通过 HTTP 返回，不需要
-Appium Inspector、额外 Web 服务或浏览器插件。
+WDA Inspector 是由 WebDriverAgent 自己提供的网页版 UI 检查与交互页面，包含**查看**和
+**交互**两种显式模式。iPad/iPhone 运行定制版 WDA 后，PC 浏览器访问 WDA 的 HTTP 地址即可看到
+当前前台应用的截图和控件树；默认的查看模式是只读的，移动鼠标高亮控件、点击后在右侧查看
+属性。切到交互模式后，可以用鼠标发送点按、滑动、长按，并通过操作栏输入文本或发送按键。
+页面 HTML、CSS、JavaScript 全部由 WDA 通过 HTTP 返回，不需要 Appium Inspector、额外 Web
+服务或浏览器插件。
 
 ![WDA Inspector 浏览器界面：左侧控件树、中间吸附截图与选中框、右侧控件属性](images/inspector-browser-preview.png)
 
-> 上图为**本地 mock 快照**的浏览器界面预览（非 iPad 真机截图）：用来说明三栏布局、鼠标悬停
-> 选中框与属性联动。真实界面内容来自 iPad 上当前前台应用。
+> 上图为**本地 mock 快照**的浏览器界面预览（非 iPad 真机截图），展示查看模式的三栏布局、鼠标
+> 悬停选中框与属性联动；当前版本顶部还提供“查看/交互”模式切换和操作栏。真实界面内容来自
+> iPad 上当前前台应用。
 
 > **没有 Mac？** 如果只有 Windows、iPhone 和 iPad（iOS/iPadOS 18+、免费 Apple ID），参见
 > [Windows 无 Mac 云端构建、Sideloadly 签名和 Appium 启动说明](windows-without-mac.md)。
@@ -18,8 +21,9 @@ Appium Inspector、额外 Web 服务或浏览器插件。
 
 ```text
 PC 浏览器
-  │  GET /inspector/（HTML/CSS/JS）
+  │  GET /inspector（HTML/CSS/JS）
   │  GET /inspector/api/snapshot（PNG + 控件树 JSON）
+  │  POST /inspector/api/{tap,longPress,swipe,text,key}（交互模式）
   ▼
 iPad 上的 WebDriverAgentRunner（XCTest 进程）
   ├─ FBScreenshot：截取原始分辨率 PNG
@@ -27,11 +31,19 @@ iPad 上的 WebDriverAgentRunner（XCTest 进程）
   └─ 返回 JSON；页面 JavaScript 负责命中测试、高亮、树和属性面板
 ```
 
+> **URL 提示**：请访问不带尾斜杠的 `/inspector`。当前 `FBRoute` 在合成带 session 的路由时会
+> 去掉尾斜杠，因此已安装构建中的 `/inspector/` 会返回 404；源码已加入带尾斜杠的兼容路由，
+> 但需重新构建并安装后才生效。
+
 检查器接口不要求先创建 WebDriver session：
 
 - 存在活跃 session 时，检查 `session.activeApplication`；
 - 没有 session 时，检查当前前台应用；
-- 页面不会点击、输入或修改设备，也不会创建/销毁 session。
+- **查看模式**只读取与显示，不向设备发送点击、输入或修改，也不会创建/销毁 session；
+- **交互模式**的动作接口同样不创建/销毁 session，而是作用于同一个目标 App；这些动作会真实
+  改变设备状态。
+
+> 动作路由只在 iOS 目标构建中注册（本项目面向 iPhone/iPad）；tvOS/watchOS 构建保持只读。
 
 检查器只新增在仓库的 WebDriverAgentLib 中，会随 `WebDriverAgentRunner` 构建进 iPad 上
 运行的测试包。它不是一个独立的 App，也不是系统 LaunchDaemon。
@@ -60,7 +72,7 @@ iPad 上的 WebDriverAgentRunner（XCTest 进程）
    **设置 → 通用 → VPN 与设备管理** 信任对应开发者证书。
 
 > 这里只列出直接使用本地仓库编译安装的步骤。不要把预编译的官方 WDA 文件拷进来替代这次
-> 构建，否则不会包含 `/inspector/` 新路由。第一次运行会编译并安装到 iPad；以后只要设备上
+> 构建，否则不会包含 `/inspector` 新路由。第一次运行会编译并安装到 iPad；以后只要设备上
 > 的签名仍有效，可以用 `test-without-building` 启动同一份构建产物（见下文）。
 
 ## 二、安装并启动到 iPad
@@ -116,7 +128,7 @@ Open Console；搜索 `ServerURLHere` 或 `WebDriverAgent`。
 2. PC 浏览器打开：
 
    ```text
-   http://<iPad 的 IP>:8100/inspector/
+   http://<iPad 的 IP>:8100/inspector
    ```
 
    直接运行 `xcodebuild` 时 WDA 默认监听所有网卡。如果启动时设置了环境变量
@@ -137,42 +149,84 @@ libimobiledevice 后执行：
 iproxy 8100 8100 -u <IPAD_UDID>
 ```
 
-然后在同一台电脑用 `http://127.0.0.1:8100/inspector/` 访问。若 WDA 实际日志端口不是 8100，
+然后在同一台电脑用 `http://127.0.0.1:8100/inspector` 访问。若 WDA 实际日志端口不是 8100，
 将上面第二个端口（设备端口）改成日志端口。不同版本的 `iproxy` 参数顺序可能略有差异，以
 `iproxy --help` 为准。`iproxy` 只是 TCP 转发，不参与界面或控件逻辑。
 
 ## 三、在浏览器中使用
 
-1. 打开 `/inspector/`，页面自动请求一次截图与控件树。
-2. **中间区域**为当前前台应用截图：
-   - 移动鼠标：按控件在屏幕上的逻辑点矩形做命中测试，框选最合适的可见控件并显示标签；
-   - 鼠标左键点击：固定选中该控件，右侧显示属性，左侧树同步定位；
-   - 点击截图空白区域或按 `Esc`：清除固定选中；
-   - 截图区域可独立滚动；缩放按钮改变显示尺寸时叠框仍按截图坐标计算。
-3. **左侧**为控件层级树：
-   - 点击三角按钮展开/折叠节点，或用全部展开/折叠操作；
-   - 搜索框按类型、标签、名称、值、identifier 过滤，并保留匹配节点的祖先；
-   - “隐藏不可见”只影响树列表，不会删除快照里的节点；
-   - 悬停可预览截图高亮，点击节点会固定选中最准确的对应节点。节点较多时可折叠无关分支。
-4. **右侧**显示选中节点的层级路径、逻辑点坐标、`rect`、identifier、label、name、value、
-   enabled、visible、accessible、focused、traits、placeholder 等快照属性；可复制选中节点
-   JSON。
-5. 顶栏 **刷新**（或 `F5`）重新截图取树。**自动刷新**默认关闭，可按 1/2/5 秒自动刷新；
-   刷新后若同一层级路径仍存在会保留选中，否则清除。取数失败时会保留上一次成功数据并显示
-   错误和重试入口。
-6. 顶栏显示当前是“活跃会话”还是“当前前台应用（无会话）”。在 iPad 上手动切换 App 后，
-   刷新（或开启自动刷新）即可检查新的前台 App。
+打开 `/inspector` 后，页面自动请求一次截图与控件树，默认处于 **查看模式**。顶部操作栏的
+**查看 / 交互** 分段按钮和“交互模式 · 手势将发送到设备”徽标会标出当前模式。
+
+### 查看模式（默认，只读）
+
+- **中间区域**为当前前台应用截图：
+  - 移动鼠标：按控件在屏幕上的逻辑点矩形做命中测试，框选最合适的可见控件并显示标签；
+  - 鼠标左键点击：固定选中该控件，右侧显示属性，左侧树同步定位；
+  - 点击截图空白区域或按 `Esc`：清除固定选中；
+  - 截图区域可独立滚动；缩放按钮改变显示尺寸时叠框仍按截图坐标计算。
+- **左侧**为控件层级树：
+  - 点击三角按钮展开/折叠节点，或用全部展开/折叠操作；
+  - 搜索框按类型、标签、名称、值、identifier 过滤，并保留匹配节点的祖先；
+  - “隐藏不可见”只影响树列表，不会删除快照里的节点；
+  - 悬停可预览截图高亮，点击节点会固定选中最准确的对应节点。节点较多时可折叠无关分支。
+- **右侧**显示选中节点的层级路径、逻辑点坐标、`rect`、identifier、label、name、value、
+  enabled、visible、accessible、focused、traits、placeholder 等快照属性；可复制选中节点
+  JSON。
+- 顶栏 **刷新**（或 `F5`）重新截图取树。**自动刷新**默认关闭，可按 1/2/5 秒自动刷新；
+  刷新后若同一层级路径仍存在会保留选中，否则清除。取数失败时会保留上一次成功数据并显示
+  错误和重试入口。
+- 顶栏显示当前是“活跃会话”还是“当前前台应用（无会话）”。在 iPad 上手动切换 App 后，
+  刷新（或开启自动刷新）即可检查新的前台 App。
+- 查看模式严格只读：文本、清空、发送及所有按键按钮都禁用；在截图上的任何鼠标操作都只用于
+  选择控件，不会向设备发送操作。
+
+### 交互模式（鼠标操作设备）
+
+点击操作栏的 **交互** 进入交互模式；点击 **查看** 回到只读模式。左侧树选择、右侧属性和手动
+刷新在两种模式下仍可使用，但交互模式下点击截图执行的是设备手势，而不是选中控件。
+
+- **左键单击**：在按下的屏幕逻辑点发送点按（`tap`）。
+- **左键拖动**（移动至少 8 个 CSS 像素且逻辑距离 ≥1pt）：从按下点滑动到释放点（`swipe`），
+  使用实际鼠标拖动耗时作为手势时长（限制在 0.05–10 秒）；终点超出截图时吸附到屏幕边缘内
+  1pt。
+- **左键按住不动约 0.6 秒**：发送 0.6 秒长按（`longPress`）。
+- **右键单击**：发送 0.8 秒长按（`longPress`），并阻止浏览器右键菜单。
+- 交互模式下悬停不会显示控件高亮，只保留选中框；按下时显示起点和拖动轨迹。动作进行期间会
+  禁用操作栏并忽略新的拖动，避免并发输入。
+
+顶部交互操作栏（仅在交互模式可用）：
+
+- **文本输入框 + 先清空 + 发送**：默认发送到设备当前聚焦的输入框。如果当前选中节点是可见的
+  可输入控件（`TextField`、`SecureTextField`、`SearchField`、`TextView`、`ComboBox`）或其
+  可输入祖先，会先点按该控件中心再输入。可先在查看模式选中文本框，再切到交互模式；也可在
+  交互模式下通过左侧树选择。没有选中可输入控件时，先在交互模式单击输入框使其获得键盘焦点。
+  “先清空”发送 `clear:true`；文本为空时只有勾选它才能发送（仅清空输入框）。
+- **Home / 音量 + / 音量 −**：发送设备硬件按键。
+- **回车 / 删除**：通过当前聚焦的文本输入发送回车／退格，需要输入框已聚焦。
+- 操作成功后会短暂提示并自动刷新一次快照；失败会显示 WDA 返回的错误信息并保留上次成功
+  快照。单次手势/按键超时 25 秒，文本操作超时 90 秒；动作期间操作栏显示忙碌状态。敏感文本
+  不会回显到错误提示中。
+
+> 交互模式向真实设备发送输入，可能修改 App 数据或导致页面跳转，请在发送前确认当前应用和
+> 选中控件。动作接口和 WDA 其他接口一样没有认证；详见下方安全说明。
+
+### 刷新与反馈
+
+刷新、自动刷新和选中保留逻辑在两种模式下相同。交互模式发送动作后会等约 350ms 再自动刷新
+一次；如果当时已有刷新在进行，会排队再刷新。若动作后设备处于动画中途，可等待页面自动刷新
+或手动按 `F5`。
 
 界面文案为中文；页面没有外链资源。使用 `contentSecurityPolicy` 仅加载 WDA 同源脚本/样式，
 所有 WDA 返回的文本用 DOM API 作为纯文本渲染，避免把控件标签当成 HTML 执行。
 
 ## 四、HTTP 接口
 
-以下接口均使用 `GET`，无需 WebDriver session，响应 `Cache-Control: no-store`。
+以下只读接口均使用 `GET`，无需 WebDriver session，响应 `Cache-Control: no-store`。
 
 | 路径 | 响应 |
 | --- | --- |
-| `/inspector`、`/inspector/` | 检查器 HTML（带 CSP） |
+| `/inspector` | 检查器 HTML（带 CSP）；后续构建也兼容 `/inspector/` |
 | `/inspector/inspector.css` | 页面样式 |
 | `/inspector/inspector.js` | 页面 ES module，含全部命中/高亮/树/详情逻辑 |
 | `/inspector/api/snapshot` | 截图与控件树合并快照，`application/json; charset=utf-8` |
@@ -221,6 +275,37 @@ iproxy 8100 8100 -u <IPAD_UDID>
 - 截图和树分两次向 XCTest 请求，**不是跨两个请求的原子事务**；动画或转场中，两者可能来自
   略有差异的时刻。自动刷新应适度，页面一次只保留一个更新中的请求。
 
+### 操作接口（仅 iOS 构建）
+
+以下 `POST` 接口供交互模式使用，同样不要求 WebDriver session；目标 App 与快照一致（存在活跃
+session 时用其 `activeApplication`，否则用当前前台 App）。坐标是逻辑点，与快照的 `screen`
+和节点 `rect` 一致。请求体必须是 JSON 对象；成功返回 `{"ok":true,"action":"...",...}` 且带
+`Cache-Control: no-store`；错误返回标准 WDA 错误 JSON。
+
+| 路径 | 请求体 | 行为 |
+| --- | --- | --- |
+| `/inspector/api/tap` | `{"x":number,"y":number}` | 在逻辑点 `(x,y)` 点按。 |
+| `/inspector/api/longPress` | `{"x":number,"y":number,"duration"?:number}` | 长按；`duration` 为秒，默认 0.6，范围 0.1–10。 |
+| `/inspector/api/swipe` | `{"fromX":number,"fromY":number,"toX":number,"toY":number,"duration"?:number}` | 从起点滑到终点；`duration` 为秒，可省略（按距离自动取 0.2–1.2），范围 0.05–10；起终点距离至少 1pt。 |
+| `/inspector/api/text` | `{"text":string,"clear"?:boolean,"x"?:number,"y"?:number}` | 向聚焦的输入框输入文本；`clear:true` 先清空；`x/y` 成对提供时先点按该点。文本最长 4096 个 UTF-16 码元；空文本仅可与 `clear:true` 一起使用。 |
+| `/inspector/api/key` | `{"key":string}` | 硬件键：`home`、`volume_up`/`volumeup`、`volume_down`/`volumedown`、`action`、`camera`、`lock`/`power`、`unlock`；输入键：`enter`/`return`、`delete`/`del`/`backspace`、`tab`、`escape`。大小写、空格、`_`、`-` 会被归一化。 |
+
+补充约束：
+
+- 坐标必须是有限数字（数字字符串或布尔值会被拒绝），并在当前屏幕范围内；`longPress`、
+  `swipe` 的时长也必须是有限数字。
+- `text` 的目标没有键盘焦点时会返回错误；用 `x/y` 或先在设备上点按输入框以获得焦点。
+- 硬件键会检查设备是否报告对应按钮；`volume_up`、`volume_down` 等只有真机可用。
+- 动作接口按路由串行执行，与快照及 Appium 命令共用 WDA 路由队列。
+
+例如，直接调用动作接口：
+
+```bash
+curl -X POST http://127.0.0.1:8100/inspector/api/tap \
+  -H 'Content-Type: application/json' \
+  --data '{"x":224,"y":747}'
+```
+
 ## 五、构建配置与开发
 
 页面源文件在 `WebDriverAgentLib/Inspector/`：
@@ -231,8 +316,9 @@ iproxy 8100 8100 -u <IPAD_UDID>
 
 为了不给 Xcode 工程的每个平台 target 都添加 Resources build phase，构建时把这三个文件
 嵌进同一模块的文字常量头文件 `WebDriverAgentLib/Inspector/FBInspectorAssets.h`。该头文件
-被 `Commands/FBDebugCommands.m` 引入；`FBDebugCommands` 的路由表新增以上接口，并实现
-快照/截图的 HTTP 处理。头文件是生成文件，**改完任何 HTML/CSS/JS 后必须重新生成并提交**：
+被 `Commands/FBDebugCommands.m` 引入；`FBDebugCommands` 的路由表新增以上只读与交互接口，
+并实现快照、截图及手势/文本/按键的 HTTP 处理。头文件是生成文件，**改完任何 HTML/CSS/JS 后
+必须重新生成并提交**：
 
 ```bash
 node Scripts/build-inspector-assets.mjs
@@ -251,7 +337,7 @@ npm run test:inspector
 
 不需要额外的 npm 依赖，也不需要修改 Xcode 的 Header Search Paths（相对 import 即可找到
 生成头）。`FBDebugCommands.m` 已加入 iOS、tvOS、watchOS 的 WebDriverAgentLib target；
-网页检查器主要面向 iOS/iPadOS。
+网页检查器主要面向 iOS/iPadOS；交互动作路由只在 `TARGET_OS_IOS` 下注册。
 
 检查器后端的关键实现位置：
 
@@ -260,9 +346,11 @@ npm run test:inspector
 | 新路由注册 | `WebDriverAgentLib/Commands/FBDebugCommands.m` 的 `+routes` |
 | 快照合成与 PNG 尺寸读取 | 同文件 `handleGetInspectorSnapshot:`、`FBInspectorPNGImageSize` |
 | 无 session 的前台 App 选择、屏幕逻辑尺寸 | 同文件 `handleGetInspectorSnapshot:`、`FBInspectorScreenMetrics` |
+| 操作路由与手势/文本/按键处理 | 同文件 `handleInspectorTap:`、`handleInspectorLongPress:`、`handleInspectorSwipe:`、`handleInspectorText:`、`handleInspectorKey:` |
 | HTML/CSS/JS 与安全响应头 | 同文件 `FBInspectorAssetPayload` |
 | 资源生成器 | `Scripts/build-inspector-assets.mjs` |
 | 页面与 JS 选中逻辑 | `WebDriverAgentLib/Inspector/index.html`、`inspector.css`、`inspector.js` |
+| 页面与 JS 交互模式、指针手势、文本目标 | `WebDriverAgentLib/Inspector/inspector.js`（`ACTION_ENDPOINTS` 及 `classifyPointerGesture`、`resolveTextTarget` 等纯辅助函数） |
 
 开发时可单独启动 mock WDA HTTP 服务加载页面，Chrome DevTools 的移动设备模式可改变可用
 工作区宽度；真正 iPhone/iPad 截图只能由真机或模拟器上的 WDA `FBScreenshot` 产出。
@@ -272,18 +360,27 @@ npm run test:inspector
 | 现象 | 排查 |
 | --- | --- |
 | 浏览器连不上 | 确认 Mac 上 WDA 进程仍在运行；从 Xcode 日志取实际 IP/端口；PC 与 iPad 同一 LAN；没有设置 `USE_IP=127.0.0.1`；必要时用 `iproxy` 走 USB |
-| `/inspector/` 404，但 `/status` 正常 | 设备运行的还是旧的/另一个 WDA 构建。停止旧测试，用本仓库重新编译安装；确认 Xcode 选的是本地 `WebDriverAgent.xcodeproj` |
+| `/inspector` 404，但 `/status` 正常 | 设备运行的还是旧的/另一个 WDA 构建。停止旧测试，用本仓库重新编译安装；确认 Xcode 选的是本地 `WebDriverAgent.xcodeproj` |
+| `/inspector/` 404，但 `/inspector` 正常 | 已安装构建的 `FBRoute` 尾斜杠限制。使用不带尾斜杠的 `/inspector`；包含兼容路由的新构建两种写法均可。 |
+| 页面没有“查看/交互”切换，或动作接口返回 404 | 设备运行的是不含交互功能的旧 WDA 构建。需要用当前源码重新构建并安装；仅刷新浏览器无法得到新页面/路由。 |
+| 交互模式下点击无反应 / 动作报错 | 确认已切到“交互”且操作栏为“就绪”，设备解锁、App 在前台；查看动作接口返回的 `message`。点击/滑动要求快照可用，长按在按住时触发，拖动需超过阈值。 |
+| 输入文本提示没有聚焦输入框 | 先在交互模式点按输入框，或在查看模式选中该 `TextField` 后切到交互再发送；回车/删除也需要输入框先获得焦点。 |
+| 动作成功但页面仍显示旧界面 | 页面会在动作后约 350ms 自动刷新一次；若恰逢动画或已有刷新正在进行，会排队刷新，可再按 `F5`。 |
 | 页面打开但显示截图错误 | 保持 iPad 解锁并点亮；切到要检查的 App；关闭系统弹窗；稍后重试。某些 DRM/受保护画面拒绝截屏 |
 | 截图正常但控件很少或点不中 | 只采集当前活动应用的辅助功能树；canvas/自绘控件若未暴露 accessibility 元素就无法选中；嵌套 WebView 取决于应用是否暴露其可访问性节点 |
 | 坐标整体偏移 | 检查 `/inspector/api/snapshot` 中 `screen`、`screenshot` 和根 `rect`；确认前台 App 方向/分屏情况，并避免在截屏与取树之间旋转设备；极窄分屏/外接屏可能有 XCTest 自身坐标差异 |
 | 刚改 UI 但浏览器仍是旧页面 | 重新运行 `node Scripts/build-inspector-assets.mjs`，重新编译安装 WDA；页面响应设置 `no-store`，普通刷新即可取新资产 |
 | Xcode 签名/安装失败 | 两个 target 的 Team 和 Bundle Identifier 是否已设置且唯一；iPad 是否打开开发者模式并信任电脑/开发者证书；必要时在 Xcode 重新登录 Apple ID 或注册设备 |
 
-这不是 Appium Inspector 的替代品：它只读、不发送操作；展示的是**当前活动 App 的辅助功能
-快照**，不是整个 iPad 屏幕的所有像素内容，也不跨多窗口/多显示器合并树。WDA 的 HTTP 接口
-本身没有登录认证，检查器也只是沿用这个可信开发网络模型；不要把 iPad 的 8100 端口暴露到
-不可信网络。需要更强隔离时，以 `USE_IP=127.0.0.1` 启动 WDA 使其只监听设备回环地址，再在
-Mac/PC 本机通过 USB `iproxy` 转发访问。
+这不是 Appium Inspector 的完整替代品：它支持鼠标点按、滑动、长按、输入文本和少量按键，
+但不具备完整的 W3C 自动化、元素定位、录制或断言能力；展示的是**当前活动 App 的辅助功能
+快照**，不是整个 iPad 屏幕的所有像素内容，也不跨多窗口/多显示器合并树。交互模式发送的是
+真实触摸/文本/按键，可能改变 App 数据或触发后续流程，请仅在受控测试环境使用。
+
+WDA 的 HTTP 接口本身没有登录认证，交互动作接口也沿用这一信任模型；不要把 iPad 的 8100
+端口暴露到不可信网络。需要更强隔离时，以 `USE_IP=127.0.0.1` 启动 WDA 使其只监听设备回环
+地址，再在 Mac/PC 本机通过 USB `iproxy` 转发访问。用完交互模式后切回“查看”只会禁用页面
+入口，不会关闭动作 HTTP 接口本身。
 
 ## 参考
 

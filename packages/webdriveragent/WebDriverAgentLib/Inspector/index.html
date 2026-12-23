@@ -168,7 +168,7 @@
         </div>
       </aside>
 
-      <section class="panel stage-panel" aria-label="设备屏幕与控件高亮">
+      <section class="panel stage-panel" id="stage-panel" data-mode="inspect" aria-label="设备屏幕与控件高亮">
         <div class="panel-head stage-head">
           <div class="stage-heading">
             <h2 class="panel-title"><span class="panel-index">02</span>设备屏幕</h2>
@@ -189,6 +189,58 @@
           </div>
         </div>
 
+        <div class="action-bar" id="action-bar" role="region" aria-label="设备动作">
+          <div class="action-row action-row--primary">
+            <div class="mode-group" role="group" aria-label="模式">
+              <span class="action-label" aria-hidden="true">模式</span>
+              <div class="mode-switch" role="group" aria-label="查看或交互模式">
+                <button class="mode-btn" id="mode-inspect" type="button" aria-pressed="true" title="查看模式：悬停预览、点击选中控件、查看树与属性，不向设备发送手势">
+                  <svg class="icon" aria-hidden="true"><use href="#i-cursor"></use></svg><span>查看</span>
+                </button>
+                <button class="mode-btn" id="mode-operate" type="button" aria-pressed="false" title="交互模式：在截图上单击点按、拖动滑动、长按长按、右键长按，发送设备动作">
+                  <svg class="icon" aria-hidden="true"><use href="#i-tap"></use></svg><span>交互</span>
+                </button>
+              </div>
+            </div>
+            <form class="text-action-form" id="text-action-form" novalidate>
+              <label class="sr-only" for="action-text">要发送到设备的文本</label>
+              <div class="text-field-wrap">
+                <svg class="icon text-field-icon" aria-hidden="true"><use href="#i-keyboard"></use></svg>
+                <input class="text-field" id="action-text" type="text" placeholder="输入要发送的文本…" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="send" maxlength="4096" aria-describedby="action-target" disabled>
+              </div>
+              <label class="check-control" for="action-clear" title="发送前先清空当前聚焦输入框的内容；空文本也可以只清空">
+                <input class="check-input" id="action-clear" type="checkbox" disabled>
+                <span class="check-box" aria-hidden="true"><svg class="icon"><use href="#i-check"></use></svg></span>
+                <span class="check-text">先清空</span>
+              </label>
+              <button class="btn btn--primary action-send" id="action-send-text" type="submit" disabled title="发送文本到当前聚焦的输入框，或选中的可输入控件">
+                <svg class="icon" aria-hidden="true"><use id="action-send-icon" href="#i-send"></use></svg>
+                <span id="action-send-label">发送</span>
+              </button>
+            </form>
+          </div>
+          <div class="action-row action-row--secondary">
+            <div class="key-group" role="group" aria-label="设备按键与输入键">
+              <span class="action-label" aria-hidden="true">按键</span>
+              <button class="key-btn" id="key-home" type="button" data-action-key="home" title="主屏幕 (Home)" aria-label="主屏幕 Home 键" disabled>Home</button>
+              <button class="key-btn" id="key-volume-up" type="button" data-action-key="volume_up" title="音量加 (Volume Up)" aria-label="音量加键" disabled>音量 +</button>
+              <button class="key-btn" id="key-volume-down" type="button" data-action-key="volume_down" title="音量减 (Volume Down)" aria-label="音量减键" disabled>音量 −</button>
+              <button class="key-btn" id="key-enter" type="button" data-action-key="enter" title="回车 (Enter / Return)" aria-label="回车 Enter 键" disabled>回车</button>
+              <button class="key-btn" id="key-delete" type="button" data-action-key="delete" title="删除 (Delete / Backspace)" aria-label="删除 Delete 键" disabled>删除</button>
+            </div>
+            <div class="action-meta">
+              <div class="action-target-wrap">
+                <svg class="icon" aria-hidden="true"><use href="#i-crosshair"></use></svg>
+                <output class="action-target" id="action-target" data-targeted="false" aria-live="polite" title="文本发送目标">文本目标：当前焦点</output>
+              </div>
+              <output class="action-status" id="action-status" data-tone="idle" role="status" aria-live="polite">
+                <span class="action-status-dot" aria-hidden="true"></span>
+                <span id="action-status-text">等待快照</span>
+              </output>
+            </div>
+          </div>
+        </div>
+
         <div class="stage-body" id="stage-body">
           <div class="stage-scroll" id="stage-scroll">
             <div class="stage-canvas" id="stage-canvas">
@@ -202,6 +254,8 @@
                     <span class="highlight-tag" id="selected-tag"></span>
                     <i class="handle handle--tl"></i><i class="handle handle--tr"></i><i class="handle handle--bl"></i><i class="handle handle--br"></i>
                   </div>
+                  <div class="gesture-origin" id="gesture-origin" hidden></div>
+                  <div class="gesture-line" id="gesture-line" hidden></div>
                 </div>
               </div>
             </div>
@@ -217,10 +271,18 @@
             <svg class="icon" aria-hidden="true"><use href="#i-eye-off"></use></svg>
             <span>选中控件位于屏幕外或尺寸为 0</span>
           </div>
+          <div class="stage-mode-badge" id="stage-mode-badge" hidden aria-hidden="true">
+            <svg class="icon"><use href="#i-tap"></use></svg>
+            <span>交互模式 · 手势将发送到设备</span>
+          </div>
+          <div class="stage-busy" id="stage-busy" hidden role="status" aria-live="polite">
+            <span class="spinner spinner--xs" aria-hidden="true"></span>
+            <span id="stage-busy-text">正在操作…</span>
+          </div>
         </div>
 
         <div class="stage-foot" aria-hidden="true">
-          <span>悬停预览 <i>·</i> 点击选中 <i>·</i> 空白取消</span>
+          <span id="stage-hint">悬停预览 <i>·</i> 点击选中 <i>·</i> 空白取消</span>
           <span>逻辑点 / pt</span>
         </div>
       </section>
@@ -273,6 +335,9 @@
     <symbol id="i-minus" viewBox="0 0 24 24"><path d="M6 12h12"/></symbol>
     <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 6v12M6 12h12"/></symbol>
     <symbol id="i-app" viewBox="0 0 24 24"><rect x="3" y="3" width="7.5" height="7.5" rx="2"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="2"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="2"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="2"/></symbol>
+    <symbol id="i-tap" viewBox="0 0 24 24"><path d="M9 11.5V5.7a1.3 1.3 0 0 1 2.6 0V10"/><path d="M11.6 10V7.6a1.3 1.3 0 0 1 2.6 0V10"/><path d="M14.2 10V8.6a1.3 1.3 0 0 1 2.6 0v5.1c0 3.6-2.4 6.1-5.9 6.1h-1c-1.9 0-3.2-.8-4.3-2.4L3.9 14a1.4 1.4 0 0 1 2.2-1.7L9 14.6V11.5"/></symbol>
+    <symbol id="i-keyboard" viewBox="0 0 24 24"><rect x="2.5" y="6" width="19" height="12" rx="2.5"/><path d="M6 9.5h.01M9.5 9.5h.01M13 9.5h.01M16.5 9.5h.01M6.5 12.5h.01M10 12.5h.01M13.5 12.5h.01M17 12.5h.01M8 15.5h8"/></symbol>
+    <symbol id="i-send" viewBox="0 0 24 24"><path d="M20.5 3.5 3.5 10.6l6.4 2.5 2.5 6.4 8.1-16Z"/><path d="m9.9 13.1 4.9-4.9"/></symbol>
   </svg>
 
   <noscript>

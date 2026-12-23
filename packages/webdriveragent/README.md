@@ -28,10 +28,12 @@ More about how to start WebDriverAgent [here](https://github.com/facebook/WebDri
 
 ## Built-in Browser UI Inspector
 
-This checkout includes **WDA Inspector**, a read-only browser UI served by WebDriverAgent itself.
-Install the locally built `WebDriverAgentRunner` on an unlocked iPad, keep the XCTest runner active,
-and open `http://<iPad-IP>:8100/inspector/` from a PC on the same network. The page shows a live
-screenshot and accessibility tree; hover highlights a control and click pins it for inspection.
+This checkout includes **WDA Inspector**, a browser inspection and interaction UI served by
+WebDriverAgent itself. Install the locally built `WebDriverAgentRunner` on an unlocked iPad, keep
+the XCTest runner active, and open `http://<iPad-IP>:8100/inspector` from a PC on the same network.
+The default **View** mode shows a live screenshot and accessibility tree; hover highlights a
+control and click pins it for inspection. Switch to the separate **Interact** mode to send real
+mouse taps, drags, long presses, text input, and hardware/typing keys to the device.
 No WebDriver session or additional web server is required.
 
 See [Installing on iPad and using WDA Inspector](docs/inspector.md) for signing, installation,

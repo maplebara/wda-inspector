@@ -1,9 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  ACTION_ENDPOINTS,
+  ACTION_TEXT_MAX_LENGTH,
+  GESTURE_DRAG_THRESHOLD_PX,
+  GESTURE_HOLD_MS,
+  GESTURE_RIGHT_CLICK_HOLD_MS,
   SnapshotError,
+  TEXT_INPUT_TYPES,
   buildCopyPayload,
+  buildGestureRequest,
+  buildKeyAction,
   buildTreeRows,
+  canUseActionControls,
+  classifyPointerGesture,
+  clampPointToScreen,
+  clientPointToScreen,
   clipRectToScreen,
   computeStats,
   extractErrorMessage,
@@ -11,20 +23,28 @@ import {
   getAncestorPaths,
   getDefaultExpandedPaths,
   getDisplayType,
+  getNodeCenter,
   getNodeSummary,
   getNodeTitle,
   getParentPath,
+  getTextInputType,
   getTypeTone,
   hitTest,
   isBackgroundNode,
   isContainerNode,
   isNodeAccessible,
   isNodeVisible,
+  isTextInputNode,
   nodeMatchesQuery,
+  normalizeActionKey,
   normalizeSnapshot,
+  parseActionResponse,
   parseSnapshot,
+  redactSensitiveText,
+  resolveTextTarget,
   searchNodes,
   serializeNodeJson,
+  validateTextAction,
 } from '../WebDriverAgentLib/Inspector/inspector.js';
 
 const node = (type, rect, extra = {}) => ({
@@ -430,6 +450,330 @@ test('clipRectToScreen clips / hides out-of-bounds and zero-size rects', () => {
 });
 
 /* ------------------------------------------------------------------ */
+/* device action helpers: text targets, gestures, keys, requests       */
+/* ------------------------------------------------------------------ */
+
+function actionTree() {
+  return node('Application', {x: 0, y: 0, width: 400, height: 800}, {
+    children: [
+      node('Other', {x: 0, y: 0, width: 400, height: 800}, {
+        children: [
+          node('TextField', {x: 20, y: 30, width: 200, height: 40}, {
+            label: '用户名',
+            children: [
+              node('StaticText', {x: 30, y: 40, width: 80, height: 20}, {label: '用户名标签', isAccessible: 'false'}),
+            ],
+          }),
+          node('TextField', {x: 20, y: 100, width: 200, height: 40}, {label: '隐藏输入', isVisible: 'false'}),
+          node('Button', {x: 20, y: 200, width: 100, height: 40}, {label: '登录', isAccessible: 'true'}),
+          node('TextView', {x: 20, y: 260, width: 200, height: 80}, {
+            label: '备注',
+            children: [
+              node('StaticText', {x: 30, y: 270, width: 60, height: 20}, {label: '备注占位', isAccessible: 'false'}),
+            ],
+          }),
+          node('SearchField', {x: 20, y: 360, width: 200, height: 36}, {label: '搜索'}),
+          node('ComboBox', {x: 20, y: 420, width: 200, height: 36}, {label: '下拉'}),
+          node('SecureTextField', {x: 20, y: 480, width: 200, height: 36}, {label: '密码'}),
+          node('TextView', {x: 380, y: 760, width: 100, height: 60}, {label: '屏幕外输入', isVisible: 'true'}),
+        ],
+      }),
+    ],
+  });
+}
+
+test('text input detection understands WDA type names and visibility', () => {
+  for (const name of TEXT_INPUT_TYPES) {
+    assert.equal(getTextInputType({type: name}), name);
+    assert.equal(getTextInputType({type: `XCUIElementType${name}`}), name);
+    assert.equal(isTextInputNode({type: `XCUIElementType${name}`, isVisible: 'true'}), true);
+  }
+  assert.deepEqual([...TEXT_INPUT_TYPES], ['TextField', 'SecureTextField', 'SearchField', 'TextView', 'ComboBox']);
+  assert.equal(getTextInputType({type: 'XCUIElementTypeStaticText'}), null);
+  assert.equal(getTextInputType({type: 'XCUIElementTypeButton'}), null);
+  assert.equal(getTextInputType({}), null);
+  assert.equal(getTextInputType(null), null);
+  assert.equal(getTextInputType({type: 'TextField'}), 'TextField');
+  assert.equal(getTextInputType({type: 'textfield'}), 'TextField');
+  // Missing isVisible means visible in WDA sparse trees; an explicit false does not target.
+  assert.equal(isTextInputNode({type: 'TextField'}), true);
+  assert.equal(isTextInputNode({type: 'TextField', isVisible: 'true'}), true);
+  assert.equal(isTextInputNode({type: 'TextField', isVisible: 'false'}), false);
+  assert.equal(isTextInputNode({type: 'Button', isVisible: 'true'}), false);
+  assert.equal(isTextInputNode(null), false);
+});
+
+test('getNodeCenter accepts nodes and rects, rejects unusable rects', () => {
+  assert.deepEqual(getNodeCenter({type: 'TextField', rect: {x: 10, y: 20, width: 100, height: 40}}), {x: 60, y: 40});
+  assert.deepEqual(getNodeCenter({x: 10, y: 20, width: 100, height: 40}), {x: 60, y: 40});
+  assert.equal(getNodeCenter({rect: {x: 0, y: 0, width: 0, height: 10}}), null);
+  assert.equal(getNodeCenter({rect: {x: 0, y: 0, width: 10, height: -1}}), null);
+  assert.equal(getNodeCenter({rect: {x: '0', y: 0, width: 10, height: 10}}), null);
+  assert.equal(getNodeCenter({rect: {x: 0, y: 0, width: Infinity, height: 10}}), null);
+  assert.equal(getNodeCenter(null), null);
+  assert.equal(getNodeCenter(undefined), null);
+});
+
+test('resolveTextTarget picks the selected editable node or nearest editable ancestor', () => {
+  const flat = flattenTree(actionTree());
+  const map = new Map(flat.map((entry) => [entry.path, entry]));
+  const screen = {width: 400, height: 800};
+  const find = (type, label) => flat.find((entry) => entry.node.type === type && entry.node.label === label);
+  const username = find('TextField', '用户名');
+  const usernameChild = flat.find((entry) => entry.parentPath === username.path);
+  const hiddenField = find('TextField', '隐藏输入');
+  const button = find('Button', '登录');
+  const notes = find('TextView', '备注');
+  const notesChild = flat.find((entry) => entry.parentPath === notes.path);
+  const search = find('SearchField', '搜索');
+  const combo = find('ComboBox', '下拉');
+  const secure = find('SecureTextField', '密码');
+  const offscreen = find('TextView', '屏幕外输入');
+  const empty = {path: null, type: null, x: null, y: null};
+
+  assert.deepEqual(resolveTextTarget(map, username.path, screen), {path: username.path, type: 'TextField', x: 120, y: 50});
+  assert.deepEqual(resolveTextTarget(map, usernameChild.path, screen), {path: username.path, type: 'TextField', x: 120, y: 50});
+  assert.deepEqual(resolveTextTarget(map, notesChild.path, screen), {path: notes.path, type: 'TextView', x: 120, y: 300});
+  assert.deepEqual(resolveTextTarget(map, search.path, screen), {path: search.path, type: 'SearchField', x: 120, y: 378});
+  assert.deepEqual(resolveTextTarget(map, combo.path, screen), {path: combo.path, type: 'ComboBox', x: 120, y: 438});
+  assert.deepEqual(resolveTextTarget(map, secure.path, screen), {path: secure.path, type: 'SecureTextField', x: 120, y: 498});
+
+  // Also accepts the flat array returned by flattenTree.
+  assert.deepEqual(resolveTextTarget(flat, username.path, screen), {path: username.path, type: 'TextField', x: 120, y: 50});
+
+  assert.deepEqual(resolveTextTarget(map, hiddenField.path, screen), empty);
+  assert.deepEqual(resolveTextTarget(map, button.path, screen), empty);
+  assert.deepEqual(resolveTextTarget(map, offscreen.path, screen), empty);
+  assert.deepEqual(resolveTextTarget(map, '0', screen), empty);
+  assert.deepEqual(resolveTextTarget(map, '0.0.0.9.9', screen), empty);
+  assert.deepEqual(resolveTextTarget(map, null, screen), empty);
+  assert.deepEqual(resolveTextTarget(map, username.path, {width: 0, height: 800}), empty);
+  assert.deepEqual(resolveTextTarget(null, username.path, screen), empty);
+});
+
+test('clientPointToScreen maps client pixels to logical points; clamp keeps swipes inside', () => {
+  const rect = {left: 100, top: 50, width: 300, height: 600};
+  const screen = {width: 400, height: 800};
+  assert.deepEqual(clientPointToScreen(rect, screen, 100, 50), {x: 0, y: 0});
+  assert.deepEqual(clientPointToScreen(rect, screen, 250, 350), {x: 200, y: 400});
+  assert.deepEqual(clientPointToScreen(rect, screen, 400, 650), {x: 400, y: 800});
+  const outside = clientPointToScreen(rect, screen, 50, 0);
+  assert.ok(Math.abs(outside.x + 200 / 3) < 1e-9);
+  assert.ok(Math.abs(outside.y + 200 / 3) < 1e-9);
+  assert.equal(clientPointToScreen({left: 0, top: 0, width: 0, height: 10}, screen, 0, 0), null);
+  assert.equal(clientPointToScreen(rect, {width: 0, height: 0}, 0, 0), null);
+  assert.equal(clientPointToScreen(rect, screen, NaN, 0), null);
+  assert.equal(clientPointToScreen(null, screen, 0, 0), null);
+
+  assert.deepEqual(clampPointToScreen({x: -20, y: 900}, screen, 1), {x: 1, y: 799});
+  assert.deepEqual(clampPointToScreen({x: 200, y: 400}, screen, 1), {x: 200, y: 400});
+  assert.deepEqual(clampPointToScreen({x: 200, y: 400}, screen), {x: 200, y: 400});
+  assert.equal(clampPointToScreen({x: NaN, y: 1}, screen, 1), null);
+  assert.equal(clampPointToScreen({x: 1, y: 2}, null, 1), null);
+});
+
+test('classifyPointerGesture: tap, swipe, hold and ignored pointers', () => {
+  assert.equal(GESTURE_HOLD_MS, 600);
+  assert.equal(GESTURE_RIGHT_CLICK_HOLD_MS, 800);
+  assert.equal(GESTURE_DRAG_THRESHOLD_PX, 8);
+  assert.equal(classifyPointerGesture({button: 0, movementPx: 0, durationMs: 90, swipeDistancePoints: 0}), 'tap');
+  assert.equal(classifyPointerGesture({button: 0, movementPx: 30, durationMs: 200, swipeDistancePoints: 12}), 'swipe');
+  assert.equal(classifyPointerGesture({button: 0, movementPx: 30, durationMs: 50, swipeDistancePoints: 12}), 'swipe');
+  assert.equal(classifyPointerGesture({button: 0, movementPx: GESTURE_DRAG_THRESHOLD_PX, durationMs: 100, swipeDistancePoints: 2}), 'swipe');
+  // Moved past the drag threshold but released at (almost) the start point: no accidental tap.
+  assert.equal(classifyPointerGesture({button: 0, movementPx: 30, durationMs: 100, swipeDistancePoints: 0.4}), 'none');
+  assert.equal(classifyPointerGesture({button: 0, movementPx: 2, durationMs: GESTURE_HOLD_MS + 50, swipeDistancePoints: 0}), 'longPress');
+  assert.equal(classifyPointerGesture({button: 0, movementPx: 2, durationMs: 700, holdFired: true}), 'none');
+  assert.equal(classifyPointerGesture({button: 2, movementPx: 0, durationMs: 100}), 'none');
+  assert.equal(classifyPointerGesture({button: 1, movementPx: 0, durationMs: 100}), 'none');
+  assert.equal(classifyPointerGesture({button: 0, movementPx: NaN, durationMs: 100}), 'none');
+  assert.equal(classifyPointerGesture({button: 0, movementPx: 0, durationMs: 599}), 'tap');
+  assert.equal(classifyPointerGesture({button: 0, movementPx: 0, durationMs: 600}), 'longPress');
+  assert.equal(classifyPointerGesture(), 'tap');
+});
+
+test('buildGestureRequest builds exact tap/longPress/swipe payloads and rejects invalid ones', () => {
+  const screen = {width: 400, height: 800};
+  const start = {x: 100.123, y: 200.456};
+  const end = {x: 250.987, y: 400.012};
+
+  assert.deepEqual(buildGestureRequest('tap', {start}), {
+    kind: 'tap',
+    endpoint: '/inspector/api/tap',
+    body: {x: 100.12, y: 200.46},
+    label: '点按',
+  });
+
+  const hold = buildGestureRequest('longPress', {start});
+  assert.equal(hold.endpoint, '/inspector/api/longPress');
+  assert.deepEqual(hold.body, {x: 100.12, y: 200.46, duration: 0.6});
+  assert.equal(buildGestureRequest('longPress', {start, durationMs: GESTURE_RIGHT_CLICK_HOLD_MS}).body.duration, 0.8);
+  assert.equal(buildGestureRequest('longPress', {start, durationMs: 1}).body.duration, 0.1);
+  assert.equal(buildGestureRequest('longPress', {start, durationMs: 60000}).body.duration, 10);
+
+  const swipe = buildGestureRequest('swipe', {start, end, durationMs: 420, screen});
+  assert.equal(swipe.endpoint, '/inspector/api/swipe');
+  assert.deepEqual(swipe.body, {fromX: 100.12, fromY: 200.46, toX: 250.99, toY: 400.01, duration: 0.42});
+  assert.equal(buildGestureRequest('swipe', {start, end, durationMs: 0}).body.duration, 0.05);
+  assert.equal(buildGestureRequest('swipe', {start, end, durationMs: 10}).body.duration, 0.05);
+  assert.equal(buildGestureRequest('swipe', {start, end, durationMs: 999999}).body.duration, 10);
+  // Without an explicit pointer duration the backend default is derived from distance.
+  assert.equal(buildGestureRequest('swipe', {start: {x: 0, y: 0}, end: {x: 300, y: 400}}).body.duration, 0.83);
+  assert.equal(buildGestureRequest('swipe', {start: {x: 0, y: 0}, end: {x: 10, y: 0}}).body.duration, 0.2);
+
+  assert.equal(buildGestureRequest('swipe', {start: {x: 10, y: 10}, end: {x: 10.4, y: 10.4}}), null);
+  assert.equal(buildGestureRequest('swipe', {start, end: {x: start.x, y: start.y}}), null);
+  assert.equal(buildGestureRequest('swipe', {start, end: {x: start.x + 0.4, y: start.y + 0.4}}), null);
+  assert.equal(buildGestureRequest('swipe', {start}), null);
+  assert.equal(buildGestureRequest('tap', {start: {x: -1, y: 0}}), null);
+  assert.equal(buildGestureRequest('tap', {start: {x: 400, y: 0}, screen}), null);
+  assert.equal(buildGestureRequest('tap', {start: {x: 399.99, y: 799.99}, screen}).body.x, 399.99);
+  assert.equal(buildGestureRequest('tap', {start: {x: NaN, y: 1}}), null);
+  assert.equal(buildGestureRequest('longPress', {start: null}), null);
+  assert.equal(buildGestureRequest('nope', {start}), null);
+  assert.equal(ACTION_ENDPOINTS.tap, '/inspector/api/tap');
+  assert.equal(ACTION_ENDPOINTS.longPress, '/inspector/api/longPress');
+  assert.equal(ACTION_ENDPOINTS.swipe, '/inspector/api/swipe');
+  assert.equal(ACTION_ENDPOINTS.text, '/inspector/api/text');
+  assert.equal(ACTION_ENDPOINTS.key, '/inspector/api/key');
+});
+
+test('normalizeActionKey and buildKeyAction canonicalise supported keys', () => {
+  assert.equal(normalizeActionKey('home'), 'home');
+  assert.equal(normalizeActionKey('Volume-Up'), 'volume_up');
+  assert.equal(normalizeActionKey('volume up'), 'volume_up');
+  assert.equal(normalizeActionKey('volume_up'), 'volume_up');
+  assert.equal(normalizeActionKey('volumeUp'), 'volume_up');
+  assert.equal(normalizeActionKey('volumedown'), 'volume_down');
+  assert.equal(normalizeActionKey('Volume Down'), 'volume_down');
+  assert.equal(normalizeActionKey('Return'), 'enter');
+  assert.equal(normalizeActionKey('BackSpace'), 'delete');
+  assert.equal(normalizeActionKey('del'), 'delete');
+  assert.equal(normalizeActionKey('power'), 'lock');
+  assert.equal(normalizeActionKey('Tab'), 'tab');
+  assert.equal(normalizeActionKey('Escape'), 'escape');
+  assert.equal(normalizeActionKey('nope'), null);
+  assert.equal(normalizeActionKey(null), null);
+  assert.equal(normalizeActionKey(''), null);
+  assert.equal(normalizeActionKey('   '), null);
+
+  assert.deepEqual(buildKeyAction('home'), {ok: true, endpoint: '/inspector/api/key', body: {key: 'home'}, label: 'Home'});
+  assert.deepEqual(buildKeyAction('volume-up'), {ok: true, endpoint: '/inspector/api/key', body: {key: 'volume_up'}, label: '音量 +'});
+  assert.equal(buildKeyAction('volume_down').label, '音量 −');
+  assert.equal(buildKeyAction('enter').body.key, 'enter');
+  assert.equal(buildKeyAction('return').label, '回车');
+  assert.equal(buildKeyAction('delete').label, '删除');
+  assert.equal(buildKeyAction('lock').body.key, 'lock');
+  const bad = buildKeyAction('what');
+  assert.equal(bad.ok, false);
+  assert.match(bad.error, /不支持/);
+  assert.equal(bad.body, undefined);
+});
+
+test('validateTextAction validates text, clear and target coordinates', () => {
+  const screen = {width: 400, height: 800};
+  assert.deepEqual(validateTextAction({text: '你好', screen}), {ok: true, body: {text: '你好', clear: false}, targeted: false});
+  assert.deepEqual(validateTextAction({text: '你好', clear: true, screen}).body, {text: '你好', clear: true});
+  const cleared = validateTextAction({text: '', clear: true, screen});
+  assert.equal(cleared.ok, true);
+  assert.deepEqual(cleared.body, {text: '', clear: true});
+  assert.equal(cleared.targeted, false);
+  assert.equal(validateTextAction({text: '', clear: false, screen}).ok, false);
+  assert.match(validateTextAction({text: '', clear: false, screen}).error, /文本/);
+  assert.equal(validateTextAction({text: null, clear: true, screen}).ok, false);
+  assert.equal(validateTextAction({text: 'hi', clear: 'yes', screen}).ok, false);
+  assert.equal(validateTextAction().ok, false);
+  assert.equal(validateTextAction({text: 'a'.repeat(ACTION_TEXT_MAX_LENGTH), screen}).ok, true);
+  assert.equal(validateTextAction({text: 'a'.repeat(ACTION_TEXT_MAX_LENGTH + 1), screen}).ok, false);
+  assert.equal(ACTION_TEXT_MAX_LENGTH, 4096);
+
+  const targeted = validateTextAction({text: 'hi', target: {x: 120, y: 50}, screen});
+  assert.deepEqual(targeted, {ok: true, body: {text: 'hi', clear: false, x: 120, y: 50}, targeted: true});
+  const clearedTarget = validateTextAction({text: '', clear: true, target: {x: 120, y: 50}, screen});
+  assert.deepEqual(clearedTarget.body, {text: '', clear: true, x: 120, y: 50});
+  assert.equal(clearedTarget.targeted, true);
+  assert.deepEqual(validateTextAction({text: 'hi', target: {x: null, y: null}, screen}).body, {text: 'hi', clear: false});
+  assert.equal(validateTextAction({text: 'hi', target: {x: 399.99, y: 799.99}, screen}).body.x, 399.99);
+
+  assert.equal(validateTextAction({text: 'hi', target: {x: 400, y: 50}, screen}).ok, false);
+  assert.equal(validateTextAction({text: 'hi', target: {x: -1, y: 50}, screen}).ok, false);
+  // 399.999 rounds to 400, which is outside the screen: reject instead of sending it.
+  assert.equal(validateTextAction({text: 'hi', target: {x: 399.999, y: 50}, screen}).ok, false);
+  assert.equal(validateTextAction({text: 'hi', target: {x: 5, y: null}, screen}).ok, false);
+  assert.equal(validateTextAction({text: 'hi', target: {x: '5', y: 6}, screen}).ok, false);
+  assert.equal(validateTextAction({text: 'hi', target: {x: 5, y: 6}, screen: null}).ok, false);
+  assert.equal(validateTextAction({text: 'hi', target: {x: 5, y: 6}}).ok, false);
+  assert.equal(validateTextAction({text: 'hi', target: 'x', screen}).ok, false);
+});
+
+test('canUseActionControls keeps viewing mode strictly read-only', () => {
+  assert.equal(canUseActionControls({mode: 'inspect', usable: true, busy: false}), false);
+  assert.equal(canUseActionControls({mode: 'inspect', usable: true, busy: true}), false);
+  assert.equal(canUseActionControls({mode: 'inspect', usable: false, busy: false}), false);
+  assert.equal(canUseActionControls({mode: 'operate', usable: true, busy: false}), true);
+  assert.equal(canUseActionControls({mode: 'operate', usable: true}), true);
+  assert.equal(canUseActionControls({mode: 'operate', usable: false, busy: false}), false);
+  assert.equal(canUseActionControls({mode: 'operate', usable: true, busy: true}), false);
+  assert.equal(canUseActionControls({mode: 'unknown', usable: true, busy: false}), false);
+  assert.equal(canUseActionControls(), false);
+});
+
+test('parseActionResponse handles success, WDA errors and non-JSON HTTP failures', () => {
+  const success = parseActionResponse({ok: true, status: 200, text: JSON.stringify({ok: true, action: 'tap', x: 1, y: 2})});
+  assert.equal(success.ok, true);
+  assert.equal(success.payload.action, 'tap');
+
+  const wdaError = parseActionResponse({
+    ok: false,
+    status: 400,
+    statusText: 'Bad Request',
+    text: JSON.stringify({value: {error: 'invalid argument', message: '坐标超出屏幕范围'}}),
+  });
+  assert.equal(wdaError.ok, false);
+  assert.equal(wdaError.message, '坐标超出屏幕范围');
+
+  const wdaErrorOnOk = parseActionResponse({
+    ok: true,
+    status: 200,
+    text: JSON.stringify({value: {error: 'unknown error', message: '需要先聚焦输入框'}}),
+  });
+  assert.equal(wdaErrorOnOk.ok, false);
+  assert.equal(wdaErrorOnOk.message, '需要先聚焦输入框');
+
+  const html = parseActionResponse({ok: false, status: 502, statusText: 'Bad Gateway', text: '<html>bad gateway</html>'});
+  assert.equal(html.ok, false);
+  assert.match(html.message, /HTTP 502/);
+  assert.doesNotMatch(html.message, /<html>/);
+  assert.match(parseActionResponse({ok: false, status: 400, text: ''}).message, /HTTP 400/);
+  assert.match(parseActionResponse({ok: false, text: 'proxy timeout'}).message, /操作失败/);
+
+  const empty = parseActionResponse({ok: true, status: 200, text: ''});
+  assert.equal(empty.ok, false);
+  assert.match(empty.message, /JSON/);
+  const badJson = parseActionResponse({ok: true, status: 200, text: 'not json'});
+  assert.equal(badJson.ok, false);
+  const notOk = parseActionResponse({ok: true, status: 200, text: JSON.stringify({ok: false, message: '设备忙'})});
+  assert.equal(notOk.ok, false);
+  assert.match(notOk.message, /设备忙/);
+  const textSuccess = parseActionResponse({
+    ok: true,
+    status: 200,
+    text: JSON.stringify({ok: true, action: 'text', textLength: 3, clear: false, targeted: true}),
+  });
+  assert.equal(textSuccess.ok, true);
+  assert.equal(textSuccess.payload.textLength, 3);
+});
+
+test('redactSensitiveText removes echoed user input from error messages', () => {
+  assert.equal(redactSensitiveText('无法输入 secret123 到输入框', 'secret123'), '无法输入 ••• 到输入框');
+  assert.equal(redactSensitiveText('a.b a.b', 'a.b'), '••• •••');
+  assert.equal(redactSensitiveText('nothing to redact', ''), 'nothing to redact');
+  assert.equal(redactSensitiveText('', 'x'), '');
+  assert.equal(redactSensitiveText(null, 'x'), '');
+  assert.equal(redactSensitiveText('保留原文', null), '保留原文');
+});
+
+/* ------------------------------------------------------------------ */
 /* copy payload                                                        */
 /* ------------------------------------------------------------------ */
 
@@ -643,9 +987,10 @@ test('FBInspectorAssets.h matches the checked-in HTML/CSS/JS', async () => {
   const result = spawnSync(
     process.execPath,
     [path.join(packageRoot, 'Scripts', 'build-inspector-assets.mjs'), '--check'],
-    {encoding: 'utf8'}
+    // Inherit stdio so the check also works in sandboxes that block piped child processes.
+    {stdio: 'inherit'}
   );
-  assert.equal(result.status, 0, result.stderr || result.stdout);
+  assert.equal(result.status, 0, result.error ? result.error.message : 'build-inspector-assets.mjs --check failed');
 });
 
 test('inspector HTML is self-hosted and contains no inline code or style attributes', async () => {
@@ -664,4 +1009,118 @@ test('inspector HTML is self-hosted and contains no inline code or style attribu
     assert.equal(match[2].trim(), '', 'script elements must not embed code');
   }
   assert.doesNotMatch(html, /(?:src|href)=["']https?:\/\//i, 'the page must not load third-party assets');
+});
+
+test('inspector HTML exposes the mode switch and compact action controls', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const {fileURLToPath} = await import('node:url');
+  const inspectorDir = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'WebDriverAgentLib', 'Inspector');
+  const html = fs.readFileSync(path.join(inspectorDir, 'index.html'), 'utf8');
+  const requiredIds = [
+    'stage-panel',
+    'mode-inspect',
+    'mode-operate',
+    'text-action-form',
+    'action-text',
+    'action-clear',
+    'action-send-text',
+    'key-home',
+    'key-volume-up',
+    'key-volume-down',
+    'key-enter',
+    'key-delete',
+    'action-target',
+    'action-status',
+    'stage-hint',
+    'stage-mode-badge',
+    'stage-busy',
+    'gesture-origin',
+    'gesture-line',
+  ];
+  for (const id of requiredIds) {
+    assert.match(html, new RegExp(`id="${id}"`), `missing #${id}`);
+  }
+  // Inspection is the default mode; both mode buttons expose their state.
+  assert.match(html, /id="stage-panel"[^>]*data-mode="inspect"/);
+  assert.match(html, /id="mode-inspect"[^>]*aria-pressed="true"[^>]*>[\s\S]*?<span>查看<\/span>/);
+  assert.match(html, /id="mode-operate"[^>]*aria-pressed="false"[^>]*>[\s\S]*?<span>交互<\/span>/);
+  // The viewing mode and the interaction mode are labelled separately.
+  assert.match(html, /class="mode-switch"[^>]*aria-label="查看或交互模式"/);
+  assert.match(html, /id="stage-mode-badge"[\s\S]*?交互模式 · 手势将发送到设备/);
+  assert.match(html, /id="mode-inspect"[^>]*title="查看模式：/);
+  assert.match(html, /id="mode-operate"[^>]*title="交互模式：/);
+  // Action controls start disabled: viewing mode is read-only until the user
+  // switches to interaction mode (and a usable snapshot exists).
+  assert.match(html, /id="action-text"[^>]*disabled/);
+  assert.match(html, /id="action-clear"[^>]*disabled/);
+  assert.match(html, /id="action-send-text"[^>]*disabled/);
+  assert.match(html, /id="action-text"[^>]*maxlength="4096"/);
+  // Key buttons use the five contract IDs and canonical keys.
+  const keys = [
+    ['key-home', 'home'],
+    ['key-volume-up', 'volume_up'],
+    ['key-volume-down', 'volume_down'],
+    ['key-enter', 'enter'],
+    ['key-delete', 'delete'],
+  ];
+  for (const [id, key] of keys) {
+    assert.match(html, new RegExp(`id="${id}"[^>]*data-action-key="${key}"[^>]*disabled`), `${id} must map to ${key} and start disabled`);
+  }
+});
+
+test('inspector JS uses the contract action endpoints and no unsafe HTML sinks', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const {fileURLToPath} = await import('node:url');
+  const scriptPath = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'WebDriverAgentLib', 'Inspector', 'inspector.js');
+  const source = fs.readFileSync(scriptPath, 'utf8');
+  for (const endpoint of Object.values(ACTION_ENDPOINTS)) {
+    assert.ok(source.includes(endpoint), `inspector.js must use ${endpoint}`);
+  }
+  assert.match(source, /method:\s*'POST'/);
+  assert.match(source, /Content-Type':\s*'application\/json'/);
+  assert.match(source, /setPointerCapture/);
+  assert.match(source, /releasePointerCapture/);
+  assert.match(source, /contextmenu/);
+  // Viewing mode is read-only: the UI gate helper and handler-level guards are both present.
+  assert.match(source, /canUseActionControls\(\{mode: state\.mode, usable, busy\}\)/);
+  assert.ok((source.match(/state\.mode !== 'operate'/g) || []).length >= 4, 'text/key/gesture handlers must guard interaction mode');
+  assert.match(source, /查看模式（只读）/);
+  assert.doesNotMatch(source, /\.innerHTML\s*=/);
+  assert.doesNotMatch(source, /\.outerHTML\s*=/);
+  assert.doesNotMatch(source, /insertAdjacentHTML\s*\(|document\.write\s*\(/);
+});
+
+test('WDA backend registers the exact inspector action routes without requiring a session', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const {fileURLToPath} = await import('node:url');
+  const commandsPath = path.join(
+    path.dirname(fileURLToPath(import.meta.url)),
+    '..',
+    'WebDriverAgentLib',
+    'Commands',
+    'FBDebugCommands.m',
+  );
+  const source = fs.readFileSync(commandsPath, 'utf8');
+  const handlers = {
+    '/inspector/api/tap': 'handleInspectorTap:',
+    '/inspector/api/longPress': 'handleInspectorLongPress:',
+    '/inspector/api/swipe': 'handleInspectorSwipe:',
+    '/inspector/api/text': 'handleInspectorText:',
+    '/inspector/api/key': 'handleInspectorKey:',
+  };
+  for (const [endpoint, handler] of Object.entries(handlers)) {
+    assert.ok(
+      source.includes(`POST:@"${endpoint}"].withoutSession`),
+      `backend must register POST ${endpoint} as a session-less route`,
+    );
+    assert.ok(source.includes(handler), `backend must implement ${handler}`);
+  }
+  assert.equal(
+    Object.keys(handlers).sort().join(','),
+    Object.values(ACTION_ENDPOINTS).sort().join(','),
+    'frontend and backend endpoint lists must stay in sync',
+  );
 });
