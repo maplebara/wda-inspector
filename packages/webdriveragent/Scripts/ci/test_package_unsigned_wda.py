@@ -66,6 +66,14 @@ class UnsignedWDAPackagerTests(unittest.TestCase):
             },
         )
         (app / "PlugIns" / XCTEST_NAME / "WebDriverAgentRunner").write_bytes(b"fake xctest")
+        # Xcode 16.4 can embed the UI test's dSYM next to the .xctest. It is
+        # debug metadata and previously made Sideloadly fail with code -69/-40.
+        dsym_binary = (
+            app / "PlugIns" / "WebDriverAgentRunner.xctest.dSYM"
+            / "Contents" / "Resources" / "DWARF" / "WebDriverAgentRunner"
+        )
+        dsym_binary.parent.mkdir(parents=True)
+        dsym_binary.write_bytes(b"\xcf\xfa\xed\xfe DWARF debug info, not app code")
         framework = app / "PlugIns" / XCTEST_NAME / "Frameworks" / FRAMEWORK_NAME
         self._plist(
             framework / "Info.plist",
@@ -103,6 +111,7 @@ class UnsignedWDAPackagerTests(unittest.TestCase):
         self.assertFalse(info["signed"])
         self.assertTrue(info["inspectorMarkerVerified"])
         self.assertEqual(info["removedTopLevelFrameworks"], ["Testing.framework", "XCTestCore.framework"])
+        self.assertEqual(info["removedDebugSymbolDirs"], ["PlugIns/WebDriverAgentRunner.xctest.dSYM"])
         saved = json.loads((self.output / INFO_NAME).read_text(encoding="utf-8"))
         self.assertEqual(saved["sha256"], info["sha256"])
 
@@ -119,6 +128,7 @@ class UnsignedWDAPackagerTests(unittest.TestCase):
                 names,
             )
             self.assertFalse(any(name.startswith(f"{prefix}Frameworks/") for name in names))
+            self.assertFalse(any(".dSYM" in name for name in names))
             self.assertFalse(any("_CodeSignature" in name for name in names))
             self.assertFalse(any(name.endswith("embedded.mobileprovision") for name in names))
             # The app must be directly under Payload, never doubly nested.

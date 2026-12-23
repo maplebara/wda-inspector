@@ -120,6 +120,7 @@ jobs:
               f"- Appium `updatedWDABundleId`: `{info['appiumUpdatedWdaBundleId']}`",
               f"- Device families: `{info['supportedDeviceFamilies']}` (iPhone + iPad)",
               f"- Inspector marker verified: `{info['inspectorMarkerVerified']}`",
+              f"- Removed debug-symbol directories: `{info.get('removedDebugSymbolDirs', [])}`",
               f"- SHA-256: `{info['sha256']}`",
               "- Download the artifact, extract the IPA on Windows, then sign/install with Sideloadly.",
               "- This workflow does not sign the app and does not prove that the free-Apple-ID launch path succeeded.",

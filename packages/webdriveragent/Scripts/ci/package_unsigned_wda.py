@@ -11,7 +11,10 @@ Appium's real-device layout:
 * PlugIns/WebDriverAgentRunner.xctest/Frameworks/WebDriverAgentLib.framework
   is kept, because it contains WebDriverAgent itself;
 * stale signatures and embedded profiles are removed, leaving a clean input
-  for a Windows signer such as Sideloadly.
+  for a Windows signer such as Sideloadly;
+* .dSYM debug-symbol bundles are removed. Xcode may embed an .xctest.dSYM
+  beside the test bundle, and Windows signers fail while trying to Mach-O
+  sign its DWARF file instead of treating it as debug metadata.
 
 The resulting zip is a real IPA (Payload/<Runner>.app at its root), not a
 renamed app archive. It is NOT signed.
@@ -149,8 +152,8 @@ def _remove_if_exists(path: Path) -> bool:
     return False
 
 
-def stage_clean_app(app: Path, destination_parent: Path) -> tuple[Path, list[str]]:
-    """Copy app to a clean Payload tree, returning the copy and stripped files."""
+def stage_clean_app(app: Path, destination_parent: Path) -> tuple[Path, list[str], list[str]]:
+    """Copy app to Payload, returning the copy, removed frameworks and dSYMs."""
     destination_parent.mkdir(parents=True, exist_ok=True)
     staged = destination_parent / APP_NAME
     # Dereference framework version symlinks while staging. The resulting
@@ -179,12 +182,29 @@ def stage_clean_app(app: Path, destination_parent: Path) -> tuple[Path, list[str
     for profile in sorted(staged.rglob("embedded.mobileprovision")):
         profile.unlink()
 
+    # UI-test builds can place <bundle>.xctest.dSYM next to the .xctest inside
+    # PlugIns. dSYM is local debug metadata, not part of the runnable app.
+    # Sideloadly otherwise attempts to code-sign its DWARF Mach-O and fails
+    # with "macho sign/edit failed (-40)".
+    removed_dsyms: list[str] = []
+    dsym_paths = sorted(staged.rglob("*.dSYM"), key=lambda path: (len(path.parts), path.as_posix()))
+    for dsym in dsym_paths:
+        if not dsym.exists() and not dsym.is_symlink():
+            continue  # Already removed together with an enclosing .dSYM.
+        removed_dsyms.append(dsym.relative_to(staged).as_posix())
+        if dsym.is_dir() and not dsym.is_symlink():
+            shutil.rmtree(dsym)
+        else:
+            dsym.unlink()
+
     validate_built_app(staged)
     if (staged / "Frameworks").exists():
         raise PackageError("top-level Frameworks survived staging cleanup")
     if not (staged / "PlugIns" / XCTEST_NAME / "Frameworks" / FRAMEWORK_NAME).is_dir():
         raise PackageError("nested WebDriverAgentLib.framework was removed by staging cleanup")
-    return staged, removed_top_level
+    if any(path.name.endswith(".dSYM") for path in staged.rglob("*")):
+        raise PackageError("debug-symbol .dSYM bundles survived staging cleanup")
+    return staged, removed_top_level, removed_dsyms
 
 
 def _is_bundle_entry(path: Path) -> bool:
@@ -243,7 +263,7 @@ def package_app(app: Path, output_dir: Path) -> dict[str, Any]:
 
     with tempfile.TemporaryDirectory(prefix=".wda-ipa-", dir=output_dir) as temporary:
         temp_root = Path(temporary)
-        staged, removed = stage_clean_app(app, temp_root / "Payload")
+        staged, removed_frameworks, removed_dsyms = stage_clean_app(app, temp_root / "Payload")
         ipa_path = output_dir / IPA_NAME
         write_ipa(temp_root, ipa_path)
 
@@ -254,6 +274,8 @@ def package_app(app: Path, output_dir: Path) -> dict[str, Any]:
             raise PackageError("IPA verification failed: runner app directory is not at Payload/ root")
         if f"{prefix}Frameworks/" in names:
             raise PackageError("IPA verification failed: top-level Frameworks is still present")
+        if any(part.endswith(".dSYM") for name in names for part in name.split("/")):
+            raise PackageError("IPA verification failed: debug-symbol .dSYM content is still present")
         nested = f"{prefix}PlugIns/{XCTEST_NAME}/Frameworks/{FRAMEWORK_NAME}/"
         if nested not in names:
             raise PackageError("IPA verification failed: nested WebDriverAgentLib.framework is missing")
@@ -273,7 +295,8 @@ def package_app(app: Path, output_dir: Path) -> dict[str, Any]:
         "signed": False,
         "builtAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         "inspectorMarkerVerified": True,
-        "removedTopLevelFrameworks": removed,
+        "removedTopLevelFrameworks": removed_frameworks,
+        "removedDebugSymbolDirs": removed_dsyms,
         **metadata,
         "appiumUpdatedWdaBundleId": updated_wda_bundle_id,
         "source": {
