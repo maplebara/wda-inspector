@@ -15,7 +15,7 @@ GitHub Actions 的 macOS runner
                               │
 Windows                      ▼
   ├─ Sideloadly（免费 Apple ID）：签名并安装到 iPhone / iPad
-  ├─ Appium + RemoteXPC 隧道：启动已安装的 WDA
+  ├─ 启动已安装的 WDA：Appium XCUITest，或 go-ios（无需 Appium）
   └─ 浏览器：http://127.0.0.1:8100/inspector
 ```
 
@@ -318,6 +318,51 @@ appium driver run xcuitest image-mounter mount `
    自定义 WDA 返回。切换设备时创建对应 UDID 的 session；对外部管理且已在运行的 WDA，也可按
    官方说明改用 `appium:webDriverAgentUrl` 附加。
 
+### 不依赖 Appium：用 go-ios 启动已安装的 WDA（可选，iPhone XR / iOS 18.6 实测）
+
+检查器的 HTML、快照和动作接口全部由 WDA 提供；Appium 只负责“启动 XCTest Runner + 转发
+8100”。因此可以完全不用 Appium（也就没有 `newCommandTimeout` 的 60 秒限制），改由
+[go-ios](https://github.com/danielpaulus/go-ios) 启动同一个已安装的 WDA。本仓库在 Windows、
+go-ios v1.3.2、上述 Sideloadly 构建上实测通过（run 11，提交 `7b7c971`）。
+
+保持以下三个窗口/进程运行：
+
+1. 下载 go-ios 的 `go-ios-win.zip` 并解压出 `ios.exe`。仍须先挂载 Developer Disk Image
+   （见上文；DDI 与启动器无关，未挂载时 WDA 同样会因缺少 XCTest 崩溃）。
+2. 启动 userspace 隧道并保持运行。记下日志里的 `starting it on port NNNNN`，后续命令的
+   `--tunnel-info-port` 填这个端口：
+
+   ```powershell
+   $env:ENABLE_GO_IOS_AGENT = "user"
+   .\ios.exe tunnel start --userspace --udid <UDID>
+   ```
+
+3. 启动已安装的 WDA 并保持运行（本次实际 Bundle ID 为 `com.criss.wda.xctrunner`）：
+
+   ```powershell
+   .\ios.exe runwda --udid <UDID> `
+     --bundleid=com.criss.wda.xctrunner `
+     --testrunnerbundleid=com.criss.wda.xctrunner `
+     --xctestconfig=WebDriverAgentRunner.xctest `
+     --tunnel-info-port=<NNNNN> `
+     --env=USE_PORT=8100 --env=MJPEG_SERVER_PORT=9100
+   ```
+
+4. 再开窗口转发 WDA 的 8100 端口并保持运行：
+
+   ```powershell
+   .\ios.exe forward 8100 8100 --udid <UDID> --tunnel-info-port=<NNNNN>
+   ```
+
+5. 访问 `http://127.0.0.1:8100/inspector`。没有 Appium session 时，顶栏显示的是
+   **当前前台应用** 而不是 **活跃会话**，这是正常的；快照、手势、文本与按键接口都照常工作。
+   需要把“设置”调到前台时可运行
+   `.\ios.exe launch com.apple.Preferences --udid <UDID> --tunnel-info-port=<NNNNN>`。
+
+已实测：切到交互模式后空闲 65 秒 WDA 仍在线；点按、滑动、长按/右键、文本输入、删除、回车、
+清空、Home、音量键全部通过。WDA 不是普通 App，不能靠点桌面图标启动；go-ios 替代的正是
+Appium 的启动与端口转发职责。Appium 与 go-ios 二选一即可。
+
 ## 四、常见问题
 
 | 现象 | 排查 |
@@ -329,9 +374,9 @@ appium driver run xcuitest image-mounter mount `
 | Appium 报 `FBSApplicationLibrary returned nil for "<bundle id>.xctrunner"` 或 `Make sure the application ... exists` | 实际安装的 Bundle ID 与 Appium 查找的不一致。勾选 `Use automatic bundle ID` 时，Sideloadly 免费账号可能在签名后 ID 末尾追加 Team ID；本次取消勾选并保留 `build-info.json` 的 `bundleId` 后，实际 ID 就是 `com.criss.wda.xctrunner`。以实际 `CFBundleIdentifier` 为准；如果 WDA 已被 Appium 清理，先用 Sideloadly 重装，再把 `appium:updatedWDABundleId` 设为完整实际 ID、`appium:updatedWDABundleIdSuffix` 设为 `""` 后重试 |
 | Appium 报 `invalid code signature, inadequate entitlements or its profile has not been explicitly trusted by the user` | 通常是开发者证书尚未在设备上信任。在 iPhone/iPad 打开 **设置 → 通用 → VPN 与设备管理 → 开发者 App**，选择 Sideloadly 签名所用 Apple ID/团队并点“信任”；然后重新创建 session，无需重装 WDA。若已信任仍失败，继续查 DDI 与嵌套 `.xctest`。 |
 | Appium 报 `Failed to start the preinstalled WebDriverAgent in 60000 ms`，设备上可见 `WebDriverAgentRunner-Runner-*.ips`，其中 `termination` 为 `Library not loaded: @rpath/XCTest.framework/XCTest` | 未挂载 Developer Disk Image。按上文“挂载 Developer Disk Image”操作后重试。每次重启设备/DDI 被卸载后都要重新挂载，并确保 Appium、隧道与设备解锁。 |
-| 浏览器访问 `http://127.0.0.1:8100/inspector` 失败 | 确认 Appium session 已真正启动 WDA，且 `newCommandTimeout` 未过期；查看日志中的 WDA 本地端口/绑定地址；也可在设备 Wi-Fi IP 上访问；先试 `/status`。若 `/status` 正常但页面 404，确认设备运行的是含检查器的构建。 |
+| 浏览器访问 `http://127.0.0.1:8100/inspector` 失败 | 确认 WDA 已真正启动：Appium session 仍在且 `newCommandTimeout` 未过期，或 go-ios 的 `runwda` 与 `forward` 都在运行；查看日志中的 WDA 本地端口/绑定地址；先试 `/status`。若 `/status` 正常但页面 404，确认设备运行的是含检查器的构建。 |
 | 访问 `http://127.0.0.1:8100/inspector/` 返回 404，但 `/inspector` 正常 | 当前已安装构建的 `FBRoute` 会去掉尾斜杠；请使用无尾斜杠的 `/inspector`。源码已为下一版构建加入带尾斜杠的兼容路由。 |
-| 检查器打开约 1 分钟后失效或 8100 连接被拒绝 | Appium 的 `newCommandTimeout` 默认 60 秒，且检查器直连 WDA，不会为 Appium 的计时器续期。创建 session 时加 `"appium:newCommandTimeout": 0`（关闭超时）；或保持通过 Appium 发命令。 |
+| 检查器打开约 1 分钟后失效或 8100 连接被拒绝 | Appium 的 `newCommandTimeout` 默认 60 秒，且检查器直连 WDA，不会为 Appium 的计时器续期。创建 session 时加 `"appium:newCommandTimeout": 0`（关闭超时）；或按上文用 go-ios 启动，彻底不使用 Appium session。 |
 | 构建校验报 `does not contain /inspector/api/snapshot marker` | 分支没有包含本次 WDA 后端修改，或检查器生成的 `FBInspectorAssets.h` 未进入构建；先本地跑 `npm run check-inspector` 并提交全部修改 |
 | 打包校验报 `UIDeviceFamily` 错误 | 不是同时支持 iPhone+iPad 的工程配置；确认没有在输入/分支覆盖设备 family |
 | Sideloadly 提示签名或安装失败 | 确认使用未签名 IPA、Apple Devices/iTunes 驱动正常、设备已信任电脑并打开开发者模式；先重启 Sideloadly 并尝试官方较新版本。保留 `build-info.json` 和错误信息，不要换未知来源 IPA |
@@ -347,6 +392,6 @@ appium driver run xcuitest image-mounter mount `
 - 下载产物后核对 `build-info.json` 的 SHA-256、`inspectorMarkerVerified: true`、实际
   `bundleId` 与来源 run；Actions artifact 的保留期有限，确认通过后请把未签名 IPA 保存到自己
   的可信位置。
-- WDA/检查器不是普通 App，也不提供开机自启；Appium/隧道/测试进程结束或设备重启后需要重新
+- WDA/检查器不是普通 App，也不提供开机自启；Appium 或 go-ios 的隧道/测试/转发进程结束或设备重启后需要重新
   启动。登录真实 iCloud/银行等敏感 App 前请确认只在自己控制的可信网络中，WDA 接口没有认证。
-- 本工作流只适用于 iOS/iPadOS 真机及 iOS 18+ 的 Windows Appium 路径，不构建模拟器版本。
+- 本工作流只适用于 iOS/iPadOS 真机及 iOS 18+ 的 Windows 启动路径，不构建模拟器版本。
