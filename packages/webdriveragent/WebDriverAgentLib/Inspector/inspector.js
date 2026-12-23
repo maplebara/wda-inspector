@@ -1211,6 +1211,7 @@ const state = {
   syncPhase: 'idle',
   previewUpdated: false,
   treeStale: false,
+  imageHash: null,
 };
 
 const ELEMENT_IDS = {
@@ -1900,6 +1901,19 @@ export function hashScreenshotBytes(input) {
   return `${bytes.length}:${(fnv >>> 0).toString(16).padStart(8, '0')}:${mix.toString(16).padStart(8, '0')}`;
 }
 
+/** Fingerprint of a base64 PNG, matching `hashScreenshotBytes` for the same bytes. */
+export function hashBase64Image(base64) {
+  if (typeof base64 !== 'string' || base64.length === 0 || typeof atob !== 'function') return '';
+  try {
+    const binary = atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+    return hashScreenshotBytes(bytes);
+  } catch {
+    return '';
+  }
+}
+
 function revokeBlobUrl(url) {
   if (typeof url !== 'string' || !url.startsWith('blob:')) return;
   if (typeof URL === 'undefined' || typeof URL.revokeObjectURL !== 'function') return;
@@ -1910,13 +1924,14 @@ function revokeBlobUrl(url) {
   }
 }
 
-function applyImageSource(src, {keepReady = false} = {}) {
+function applyImageSource(src, {keepReady = false, hash = null} = {}) {
   if (!els || !els.screenshot) return;
   const previous = state.imageSrc;
   if (previous === src && (state.imageStatus === 'ready' || state.imageStatus === 'loading')) return;
   state.imageToken += 1;
   const token = state.imageToken;
   state.imageSrc = src;
+  state.imageHash = hash || null;
   // Live preview frames keep the stage usable while they decode; otherwise a
   // quick second gesture could be ignored during the ~50ms image swap.
   if (!(keepReady && state.imageStatus === 'ready')) state.imageStatus = 'loading';
@@ -1931,13 +1946,14 @@ function syncScreenshot() {
     const previous = state.imageSrc;
     state.imageToken += 1;
     state.imageSrc = null;
+    state.imageHash = null;
     state.imageStatus = 'idle';
     els.screenshot.removeAttribute('src');
     els.screenshot.removeAttribute('data-load-token');
     if (previous) revokeBlobUrl(previous);
     return;
   }
-  applyImageSource(`data:${shot.mimeType};base64,${shot.base64}`);
+  applyImageSource(`data:${shot.mimeType};base64,${shot.base64}`, {hash: hashBase64Image(shot.base64)});
 }
 
 function handleScreenshotLoad() {
@@ -2854,6 +2870,7 @@ const LIVE_PREVIEW_MAX_MS = 4500;
 const LIVE_PREVIEW_MAX_AFTER_POST_MS = 1800;
 const LIVE_PREVIEW_NO_CHANGE_GRACE_MS = 300;
 const LIVE_PREVIEW_SETTLE_FRAMES = 2;
+const LIVE_PREVIEW_MAX_FAILURES = 4;
 
 /**
  * Decide when the live screenshot watcher can stop polling. Pure helper so the
@@ -3100,7 +3117,7 @@ async function requestPreviewScreenshot(signal) {
   return {blob, hash: hashScreenshotBytes(buffer)};
 }
 
-function applyLivePreviewBlob(blob) {
+function applyLivePreviewBlob(blob, hash) {
   if (!els || !els.screenshot) return;
   let url;
   try {
@@ -3108,7 +3125,7 @@ function applyLivePreviewBlob(blob) {
   } catch {
     return;
   }
-  applyImageSource(url, {keepReady: true});
+  applyImageSource(url, {keepReady: true, hash});
   state.previewUpdated = true;
   state.treeStale = true;
   renderSyncUI();
@@ -3116,25 +3133,37 @@ function applyLivePreviewBlob(blob) {
 }
 
 async function watchLiveScreenshots(sync) {
-  let lastHash = null;
+  // Seed the comparison with the image already on screen. Otherwise a change
+  // that is visible on the very first poll would be mistaken for a baseline
+  // and never previewed (or resynced after an action error).
+  let lastHash = sync.baselineHash || null;
   let stableFrames = 0;
+  let consecutiveFailures = 0;
   while (!sync.stopped && actionSync === sync && actionEpoch === sync.epoch) {
     let frame;
     try {
       frame = await requestPreviewScreenshot(sync.abort.signal);
+      consecutiveFailures = 0;
     } catch {
-      // Screenshot polling is best-effort: the full snapshot still follows
-      // once the action request succeeds.
-      return;
+      if (sync.stopped || actionSync !== sync || actionEpoch !== sync.epoch) return;
+      // Screenshot polling is best-effort: retry a transient capture failure a
+      // few times, then let the full snapshot take over.
+      consecutiveFailures += 1;
+      if (consecutiveFailures >= LIVE_PREVIEW_MAX_FAILURES) return;
+      await new Promise((resolve) => setTimeout(resolve, LIVE_PREVIEW_INTERVAL_MS));
+      continue;
     }
     if (sync.stopped || actionSync !== sync || actionEpoch !== sync.epoch) return;
     if (lastHash === null) {
       lastHash = frame.hash;
+      stableFrames = 0;
+      sync.changed = true;
+      applyLivePreviewBlob(frame.blob, frame.hash);
     } else if (frame.hash !== lastHash) {
       lastHash = frame.hash;
       stableFrames = 0;
       sync.changed = true;
-      applyLivePreviewBlob(frame.blob);
+      applyLivePreviewBlob(frame.blob, frame.hash);
     } else {
       stableFrames += 1;
     }
@@ -3162,6 +3191,8 @@ function beginActionSync() {
   }
   actionEpoch += 1;
   const hadStaleView = state.treeStale === true;
+  const hadPreview = state.previewUpdated === true;
+  const baselineHash = typeof state.imageHash === 'string' && state.imageHash ? state.imageHash : null;
   const sync = {
     epoch: actionEpoch,
     startedAt: nowMs(),
@@ -3171,12 +3202,15 @@ function beginActionSync() {
     stopped: false,
     changed: false,
     hadStaleView,
+    baselineHash,
     abort: new AbortController(),
   };
   actionSync = sync;
   state.syncing = true;
   state.syncPhase = 'screenshot';
-  state.previewUpdated = false;
+  // A previous action's live preview stays on screen while the next action is
+  // in flight, so do not pretend the display matches the old tree again.
+  state.previewUpdated = hadStaleView && hadPreview;
   state.treeStale = true;
   if (state.hoverSource === 'canvas' || state.hoverSource === 'tree') {
     state.hoverPath = null;

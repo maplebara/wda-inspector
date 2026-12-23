@@ -30,6 +30,7 @@ import {
   getParentPath,
   getTextInputType,
   getTypeTone,
+  hashBase64Image,
   hashScreenshotBytes,
   hitTest,
   isBackgroundNode,
@@ -1046,6 +1047,16 @@ test('hashScreenshotBytes fingerprints bytes deterministically without crypto.su
   assert.equal(hashScreenshotBytes(null), '');
   assert.equal(hashScreenshotBytes('png'), '');
   assert.match(hashScreenshotBytes(first), /^\d+:[0-9a-f]{8}:[0-9a-f]{8}$/);
+});
+
+test('hashBase64Image matches hashScreenshotBytes for the same PNG bytes', () => {
+  const bytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4, 250, 251, 252, 253]);
+  const base64 = Buffer.from(bytes).toString('base64');
+  assert.equal(hashBase64Image(base64), hashScreenshotBytes(bytes));
+  assert.notEqual(hashBase64Image(base64), hashScreenshotBytes(new Uint8Array([1, 2, 3])));
+  assert.equal(hashBase64Image(''), '');
+  assert.equal(hashBase64Image('not base64 !!!'), '');
+  assert.equal(hashBase64Image(null), '');
 });
 
 test('shouldStopLivePreview stops on failure, stable frames, no-change grace, and hard limits', () => {
