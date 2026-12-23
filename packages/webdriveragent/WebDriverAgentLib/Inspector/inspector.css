@@ -2490,6 +2490,31 @@ mark {
   border: 1px solid rgba(255, 178, 87, 0.3);
 }
 
+.stage-busy[data-tone="sync"] {
+  color: #d8f7f3;
+  border-color: rgba(95, 227, 208, 0.34);
+}
+
+.stage-busy[data-tone="sync"] .spinner {
+  border-top-color: #6fe8d7;
+  border-right-color: rgba(95, 227, 208, 0.4);
+}
+
+.stage-busy[data-tone="warn"] {
+  color: var(--amber-strong);
+}
+
+.stage-busy[data-tone="error"] {
+  color: #ffd4cd;
+  border-color: rgba(255, 124, 110, 0.42);
+}
+
+.stage-busy[data-tone="error"] .spinner {
+  border-color: rgba(255, 124, 110, 0.38);
+  border-top-color: #ff9d8e;
+  animation: none;
+}
+
 .spinner--xs {
   width: 12px;
   height: 12px;

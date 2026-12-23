@@ -17,6 +17,7 @@
  */
 
 export const SNAPSHOT_ENDPOINT = '/inspector/api/snapshot';
+export const SCREENSHOT_ENDPOINT = '/inspector/api/screenshot.png';
 export const REQUEST_TIMEOUT_MS = 35000;
 
 const MAX_TREE_NODES = 50000;
@@ -1163,7 +1164,12 @@ let requestSequence = 0;
 let autoTimer = null;
 let treeWindowFrame = 0;
 let stageLayoutFrame = 0;
-let postActionRefreshTimer = null;
+// Monotonic action epoch: incremented when a device action starts. A snapshot
+// belongs to the epoch captured when its request was issued; snapshots from an
+// older epoch are ignored so a pre-action response can never overwrite live
+// post-action preview frames or a newer tree.
+let actionEpoch = 0;
+let actionSync = null;
 
 const state = {
   initialized: false,
@@ -1201,6 +1207,10 @@ const state = {
   mode: 'inspect',
   action: {inFlight: null, last: null},
   gesture: null,
+  syncing: false,
+  syncPhase: 'idle',
+  previewUpdated: false,
+  treeStale: false,
 };
 
 const ELEMENT_IDS = {
@@ -1608,6 +1618,10 @@ function describeFailure(error) {
 }
 
 async function refresh({reason = 'manual'} = {}) {
+  // Regular refreshes stay out of the way while an action is in flight. The
+  // action pipeline issues its own snapshot as soon as the action succeeds and
+  // reuses any queued refresh so the newest epoch wins.
+  if (state.action.inFlight && reason !== 'action') return;
   if (inFlight) {
     // A request is already running. Remember that another snapshot is wanted so
     // a fresh one is fetched as soon as the current request settles (this is how
@@ -1619,6 +1633,7 @@ async function refresh({reason = 'manual'} = {}) {
   refreshQueued = false;
   state.loading = true;
   const sequence = ++requestSequence;
+  const requestEpoch = actionEpoch;
   updateLoadingUI();
   renderTopbar();
   renderErrorBanner();
@@ -1630,10 +1645,21 @@ async function refresh({reason = 'manual'} = {}) {
   try {
     const snapshot = await requestSnapshot();
     if (sequence !== requestSequence) return;
+    // A newer action started while this snapshot was being captured. Its own
+    // pipeline will fetch a fresh snapshot; never apply this pre-action result
+    // over the live preview.
+    if (requestEpoch !== actionEpoch) return;
+    finishActionSyncForEpoch(requestEpoch, {stale: false});
     state.loading = false;
     applySnapshot(snapshot, Date.now());
   } catch (error) {
     if (sequence !== requestSequence) return;
+    if (requestEpoch !== actionEpoch) return;
+    // A failed refresh normally keeps the previous tree/screenshot pair usable.
+    // Only an action refresh (or retrying one) leaves a live preview ahead of
+    // the tree, in which case the stale state and preview must be preserved.
+    const keepStale = state.treeStale || !!(actionSync && actionSync.epoch === requestEpoch);
+    finishActionSyncForEpoch(requestEpoch, {stale: keepStale, keepPreview: keepStale});
     state.loading = false;
     applyFailure(error);
   } finally {
@@ -1644,6 +1670,7 @@ async function refresh({reason = 'manual'} = {}) {
       renderTopbar();
       renderErrorBanner();
       renderStageState();
+      updateActionUI();
       if (refreshQueued) {
         refreshQueued = false;
         void refresh({reason: 'queued'});
@@ -1852,29 +1879,71 @@ function zoomFit() {
   setZoom({mode: 'fit', level: state.zoom.level});
 }
 
+/**
+ * Cheap, dependency-free fingerprint for PNG bytes. Used to detect live screen
+ * changes without relying on crypto.subtle (the inspector may be opened from a
+ * plain-HTTP LAN origin, which is not a secure context).
+ */
+export function hashScreenshotBytes(input) {
+  let bytes;
+  if (input instanceof Uint8Array) bytes = input;
+  else if (input instanceof ArrayBuffer) bytes = new Uint8Array(input);
+  else if (ArrayBuffer.isView(input)) bytes = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+  else return '';
+  let fnv = 0x811c9dc5;
+  let mix = 0x9e3779b9;
+  for (let index = 0; index < bytes.length; index += 1) {
+    const value = bytes[index];
+    fnv = Math.imul(fnv ^ value, 16777619);
+    mix = (Math.imul(mix, 33) ^ value) >>> 0;
+  }
+  return `${bytes.length}:${(fnv >>> 0).toString(16).padStart(8, '0')}:${mix.toString(16).padStart(8, '0')}`;
+}
+
+function revokeBlobUrl(url) {
+  if (typeof url !== 'string' || !url.startsWith('blob:')) return;
+  if (typeof URL === 'undefined' || typeof URL.revokeObjectURL !== 'function') return;
+  try {
+    URL.revokeObjectURL(url);
+  } catch {
+    // The browser may have already released this URL.
+  }
+}
+
+function applyImageSource(src, {keepReady = false} = {}) {
+  if (!els || !els.screenshot) return;
+  const previous = state.imageSrc;
+  if (previous === src && (state.imageStatus === 'ready' || state.imageStatus === 'loading')) return;
+  state.imageToken += 1;
+  const token = state.imageToken;
+  state.imageSrc = src;
+  // Live preview frames keep the stage usable while they decode; otherwise a
+  // quick second gesture could be ignored during the ~50ms image swap.
+  if (!(keepReady && state.imageStatus === 'ready')) state.imageStatus = 'loading';
+  els.screenshot.dataset.loadToken = String(token);
+  els.screenshot.src = src;
+  if (previous && previous !== src) revokeBlobUrl(previous);
+}
+
 function syncScreenshot() {
   const shot = state.snapshot ? state.snapshot.screenshot : null;
   if (!shot || !shot.base64) {
+    const previous = state.imageSrc;
     state.imageToken += 1;
     state.imageSrc = null;
     state.imageStatus = 'idle';
     els.screenshot.removeAttribute('src');
     els.screenshot.removeAttribute('data-load-token');
+    if (previous) revokeBlobUrl(previous);
     return;
   }
-  const url = `data:${shot.mimeType};base64,${shot.base64}`;
-  if (state.imageSrc === url && (state.imageStatus === 'ready' || state.imageStatus === 'loading')) return;
-  state.imageToken += 1;
-  const token = state.imageToken;
-  state.imageSrc = url;
-  state.imageStatus = 'loading';
-  els.screenshot.dataset.loadToken = String(token);
-  els.screenshot.src = url;
+  applyImageSource(`data:${shot.mimeType};base64,${shot.base64}`);
 }
 
 function handleScreenshotLoad() {
   const token = Number(els.screenshot.dataset.loadToken || '0');
-  if (token !== state.imageToken || state.imageStatus !== 'loading') return;
+  if (token !== state.imageToken) return;
+  if (state.imageStatus !== 'loading' && state.imageStatus !== 'ready') return;
   state.imageStatus = 'ready';
   applyScreenshotLayout();
   renderStageState();
@@ -1884,7 +1953,8 @@ function handleScreenshotLoad() {
 
 function handleScreenshotError() {
   const token = Number(els.screenshot.dataset.loadToken || '0');
-  if (token !== state.imageToken || state.imageStatus !== 'loading') return;
+  if (token !== state.imageToken) return;
+  if (state.imageStatus !== 'loading' && state.imageStatus !== 'ready') return;
   state.imageStatus = 'error';
   applyScreenshotLayout();
   renderStageState();
@@ -1944,7 +2014,10 @@ function positionVisibleTags() {
 function updateOverlay() {
   if (!els) return;
   const screen = state.snapshot ? state.snapshot.screen : null;
-  const ready = isStageReady() && isScreenUsable(screen);
+  // While the screenshot is ahead of the tree there is no trustworthy geometry
+  // to draw; keep the fresh screen visible but hide stale highlights until the
+  // matching snapshot arrives.
+  const ready = isStageReady() && !state.treeStale && isScreenUsable(screen);
   const selectedFlat = state.selectedPath ? state.flatByPath.get(state.selectedPath) : null;
   const hoverFlat = state.hoverPath && state.hoverPath !== state.selectedPath
     ? state.flatByPath.get(state.hoverPath)
@@ -1994,15 +2067,17 @@ function updateOverlay() {
 function updateLoadingUI() {
   if (!els) return;
   const loading = state.loading;
-  els.refreshBtn.disabled = loading;
-  els.refreshBtn.classList.toggle('is-loading', loading);
-  els.refreshBtn.setAttribute('aria-busy', loading ? 'true' : 'false');
-  els.refreshBtn.title = loading ? '正在获取最新快照…' : '刷新快照 (F5)';
-  els.refreshText.textContent = loading ? (state.snapshot ? '刷新中' : '连接中') : '刷新';
+  const syncing = state.syncing === true;
+  const busy = loading || syncing;
+  els.refreshBtn.disabled = busy;
+  els.refreshBtn.classList.toggle('is-loading', busy);
+  els.refreshBtn.setAttribute('aria-busy', busy ? 'true' : 'false');
+  els.refreshBtn.title = loading ? '正在获取最新快照…' : (syncing ? '正在同步最新画面与控件树…' : '刷新快照 (F5)');
+  els.refreshText.textContent = loading ? (state.snapshot ? '刷新中' : '连接中') : (syncing ? '同步中' : '刷新');
   els.topProgress.hidden = !loading;
-  els.errorRetry.disabled = loading;
-  els.errorRetryText.textContent = loading ? '重试中…' : '重试';
-  els.stageRetry.disabled = loading;
+  els.errorRetry.disabled = busy;
+  els.errorRetryText.textContent = loading ? '重试中…' : (syncing ? '同步中…' : '重试');
+  els.stageRetry.disabled = busy;
 }
 
 function renderTopbar() {
@@ -2088,15 +2163,24 @@ function renderErrorBanner() {
   els.errorMessage.textContent = error.message;
   if (state.snapshot) {
     els.errorNote.hidden = false;
-    els.errorNote.textContent = state.lastUpdated
-      ? `已保留 ${formatClockTime(state.lastUpdated.ms)} 获取的上次成功快照，界面仍可继续检查。`
-      : '已保留上次成功获取的快照，界面仍可继续检查。';
+    if (state.treeStale && state.previewUpdated) {
+      els.errorNote.textContent = state.lastUpdated
+        ? `屏幕预览已更新，但控件树仍停留在 ${formatClockTime(state.lastUpdated.ms)} 的快照；可重试同步。`
+        : '屏幕预览已更新，但控件树尚未同步；可重试同步。';
+    } else if (state.treeStale) {
+      els.errorNote.textContent = '控件树尚未同步，屏幕仍为上次成功快照；可重试同步。';
+    } else {
+      els.errorNote.textContent = state.lastUpdated
+        ? `已保留 ${formatClockTime(state.lastUpdated.ms)} 获取的上次成功快照，界面仍可继续检查。`
+        : '已保留上次成功获取的快照，界面仍可继续检查。';
+    }
   } else {
     els.errorNote.hidden = true;
     els.errorNote.textContent = '';
   }
-  els.errorRetry.disabled = state.loading;
-  els.errorRetryText.textContent = state.loading ? '重试中…' : '重试';
+  const busy = state.loading || state.syncing;
+  els.errorRetry.disabled = busy;
+  els.errorRetryText.textContent = state.loading ? '重试中…' : (state.syncing ? '同步中…' : '重试');
 }
 
 function renderStageMeta() {
@@ -2762,7 +2846,39 @@ function renderAll() {
 
 const ACTION_TIMEOUT_MS = 25000;
 const TEXT_ACTION_TIMEOUT_MS = 90000;
-const ACTION_SETTLE_MS = 350;
+// Live screenshots are polled while an action runs (and until the screen
+// settles) so the browser can show the device's new frame before the action
+// request itself finishes waiting for XCTest quiescence.
+const LIVE_PREVIEW_INTERVAL_MS = 60;
+const LIVE_PREVIEW_MAX_MS = 4500;
+const LIVE_PREVIEW_MAX_AFTER_POST_MS = 1800;
+const LIVE_PREVIEW_NO_CHANGE_GRACE_MS = 300;
+const LIVE_PREVIEW_SETTLE_FRAMES = 2;
+
+/**
+ * Decide when the live screenshot watcher can stop polling. Pure helper so the
+ * timing rules are unit-testable without a DOM.
+ */
+export function shouldStopLivePreview({
+  startedAt = 0,
+  now = 0,
+  postDone = false,
+  postSucceeded = false,
+  postDoneAt = null,
+  changed = false,
+  stableFrames = 0,
+} = {}) {
+  if (!Number.isFinite(startedAt) || !Number.isFinite(now)) return true;
+  if (postDone) {
+    if (!postSucceeded) return true;
+    if (changed && stableFrames >= LIVE_PREVIEW_SETTLE_FRAMES) return true;
+    if (postDoneAt !== null && Number.isFinite(postDoneAt)) {
+      if (!changed && now - postDoneAt >= LIVE_PREVIEW_NO_CHANGE_GRACE_MS) return true;
+      if (now - postDoneAt >= LIVE_PREVIEW_MAX_AFTER_POST_MS) return true;
+    }
+  }
+  return now - startedAt >= LIVE_PREVIEW_MAX_MS;
+}
 
 function isSnapshotUsable() {
   return !!(state.snapshot && isScreenUsable(state.snapshot.screen));
@@ -2773,6 +2889,9 @@ function isActionBusy() {
 }
 
 function currentTextTarget() {
+  // The old tree's coordinates may no longer match the fresh preview. Fall
+  // back to the device's current keyboard focus until the matching tree lands.
+  if (state.treeStale) return {...EMPTY_TEXT_TARGET};
   return resolveTextTarget(state.flatByPath, state.selectedPath, state.snapshot ? state.snapshot.screen : null);
 }
 
@@ -2818,8 +2937,11 @@ function updateActionTargetUI() {
     els.actionTarget.title = `已选中可输入控件 #${target.path}：发送文本前会先点按 ${target.type} 中心 (${formatNumber(target.x)}, ${formatNumber(target.y)})。`;
     els.actionTarget.dataset.targeted = 'true';
   } else {
-    els.actionTarget.textContent = '文本目标：当前焦点（选中可输入控件可自动定位）';
-    els.actionTarget.title = '未选中可输入控件：文本会发送到设备当前聚焦的输入框。可在查看模式点击或从层级树选中 TextField / TextView 等可输入控件，发送时会先点按该控件中心。';
+    const syncing = state.treeStale;
+    els.actionTarget.textContent = syncing ? '文本目标：当前焦点（控件树同步中）' : '文本目标：当前焦点（选中可输入控件可自动定位）';
+    els.actionTarget.title = syncing
+      ? '控件树仍在同步：为避免旧坐标误导，本次文本会直接发送到设备当前聚焦的输入框。'
+      : '未选中可输入控件：文本会发送到设备当前聚焦的输入框。可在查看模式点击或从层级树选中 TextField / TextView 等可输入控件，发送时会先点按该控件中心。';
     els.actionTarget.dataset.targeted = 'false';
   }
 }
@@ -2848,6 +2970,23 @@ function renderActionStatus() {
   els.actionStatus.title = text;
 }
 
+function currentSyncStatus() {
+  const preview = state.previewUpdated === true;
+  if (state.syncing) {
+    if (state.syncPhase === 'tree') {
+      return {tone: 'sync', text: preview ? '屏幕已更新 · 控件树同步中…' : '正在同步控件树…'};
+    }
+    return {tone: 'sync', text: preview ? '屏幕已更新 · 正在同步…' : '正在更新屏幕画面…'};
+  }
+  if (state.treeStale) {
+    if (state.error) {
+      return {tone: 'error', text: preview ? '屏幕已更新 · 控件树未更新' : '画面未更新 · 请重试'};
+    }
+    return {tone: 'warn', text: '控件树可能已过期 · 请刷新'};
+  }
+  return null;
+}
+
 function updateActionUI() {
   if (!els) return;
   const usable = isSnapshotUsable();
@@ -2869,8 +3008,12 @@ function updateActionUI() {
   const sendBusy = !!active && active.buttonId === els.actionSendText.id;
   els.actionSendLabel.textContent = sendBusy ? '发送中…' : '发送';
   els.actionSendIcon.setAttribute('href', sendBusy ? '#i-refresh' : '#i-send');
-  els.stageBusy.hidden = !busy;
-  els.stageBusyText.textContent = busy && active ? `正在${active.description}…` : '正在操作…';
+  const sync = busy ? null : currentSyncStatus();
+  els.stageBusy.hidden = !(busy || sync);
+  els.stageBusy.dataset.tone = busy ? 'busy' : (sync ? sync.tone : '');
+  els.stageBusyText.textContent = busy && active
+    ? `正在${active.description}…${state.previewUpdated ? ' · 画面已更新' : ''}`
+    : (sync ? sync.text : '正在操作…');
   els.stagePanel.dataset.busy = busy ? 'true' : 'false';
   updateActionTargetUI();
   renderActionStatus();
@@ -2934,13 +3077,172 @@ async function postAction(endpoint, body, timeoutMs = ACTION_TIMEOUT_MS) {
   }
 }
 
-function schedulePostActionRefresh() {
-  if (postActionRefreshTimer !== null) clearTimeout(postActionRefreshTimer);
-  postActionRefreshTimer = setTimeout(() => {
-    postActionRefreshTimer = null;
-    if (!state.initialized) return;
-    refresh({reason: 'action'});
-  }, ACTION_SETTLE_MS);
+function renderSyncUI() {
+  if (!els) return;
+  updateLoadingUI();
+  updateActionUI();
+  updateOverlay();
+}
+
+async function requestPreviewScreenshot(signal) {
+  const response = await fetchImpl(`${SCREENSHOT_ENDPOINT}?ts=${Date.now()}`, {
+    method: 'GET',
+    cache: 'no-store',
+    credentials: 'same-origin',
+    headers: {Accept: 'image/png'},
+    signal,
+  });
+  if (!response.ok) throw new Error(`screenshot HTTP ${response.status}`);
+  const blob = await response.blob();
+  if (!blob || blob.size === 0) throw new Error('empty screenshot');
+  if (blob.type && !blob.type.toLowerCase().startsWith('image/')) throw new Error('unexpected screenshot type');
+  const buffer = await blob.arrayBuffer();
+  return {blob, hash: hashScreenshotBytes(buffer)};
+}
+
+function applyLivePreviewBlob(blob) {
+  if (!els || !els.screenshot) return;
+  let url;
+  try {
+    url = URL.createObjectURL(blob);
+  } catch {
+    return;
+  }
+  applyImageSource(url, {keepReady: true});
+  state.previewUpdated = true;
+  state.treeStale = true;
+  renderSyncUI();
+  renderStageState();
+}
+
+async function watchLiveScreenshots(sync) {
+  let lastHash = null;
+  let stableFrames = 0;
+  while (!sync.stopped && actionSync === sync && actionEpoch === sync.epoch) {
+    let frame;
+    try {
+      frame = await requestPreviewScreenshot(sync.abort.signal);
+    } catch {
+      // Screenshot polling is best-effort: the full snapshot still follows
+      // once the action request succeeds.
+      return;
+    }
+    if (sync.stopped || actionSync !== sync || actionEpoch !== sync.epoch) return;
+    if (lastHash === null) {
+      lastHash = frame.hash;
+    } else if (frame.hash !== lastHash) {
+      lastHash = frame.hash;
+      stableFrames = 0;
+      sync.changed = true;
+      applyLivePreviewBlob(frame.blob);
+    } else {
+      stableFrames += 1;
+    }
+    if (shouldStopLivePreview({
+      startedAt: sync.startedAt,
+      now: nowMs(),
+      postDone: sync.postDone,
+      postSucceeded: sync.postSucceeded,
+      postDoneAt: sync.postDoneAt,
+      changed: sync.changed,
+      stableFrames,
+    })) return;
+    await new Promise((resolve) => setTimeout(resolve, LIVE_PREVIEW_INTERVAL_MS));
+  }
+}
+
+function beginActionSync() {
+  if (actionSync) {
+    actionSync.stopped = true;
+    try {
+      actionSync.abort.abort();
+    } catch {
+      // ignore abort failures
+    }
+  }
+  actionEpoch += 1;
+  const hadStaleView = state.treeStale === true;
+  const sync = {
+    epoch: actionEpoch,
+    startedAt: nowMs(),
+    postDone: false,
+    postSucceeded: false,
+    postDoneAt: null,
+    stopped: false,
+    changed: false,
+    hadStaleView,
+    abort: new AbortController(),
+  };
+  actionSync = sync;
+  state.syncing = true;
+  state.syncPhase = 'screenshot';
+  state.previewUpdated = false;
+  state.treeStale = true;
+  if (state.hoverSource === 'canvas' || state.hoverSource === 'tree') {
+    state.hoverPath = null;
+    state.hoverSource = null;
+  }
+  renderSyncUI();
+  void watchLiveScreenshots(sync);
+  return sync;
+}
+
+function finishActionSyncForEpoch(epoch, {stale = false, keepPreview = false} = {}) {
+  if (epoch !== actionEpoch) return;
+  if (actionSync) {
+    actionSync.stopped = true;
+    try {
+      actionSync.abort.abort();
+    } catch {
+      // ignore abort failures
+    }
+    actionSync = null;
+  }
+  state.syncing = false;
+  state.syncPhase = 'idle';
+  state.treeStale = stale;
+  if (!keepPreview) state.previewUpdated = false;
+}
+
+function markActionSyncPostSuccess(sync) {
+  if (!sync || actionSync !== sync || sync.epoch !== actionEpoch) return;
+  sync.postDone = true;
+  sync.postSucceeded = true;
+  sync.postDoneAt = nowMs();
+  state.syncPhase = 'tree';
+  renderSyncUI();
+  void refresh({reason: 'action'});
+}
+
+function handleActionSyncFailure(sync) {
+  if (!sync || actionSync !== sync || sync.epoch !== actionEpoch) return;
+  sync.postDone = true;
+  sync.postSucceeded = false;
+  sync.postDoneAt = nowMs();
+  sync.stopped = true;
+  try {
+    sync.abort.abort();
+  } catch {
+    // ignore abort failures
+  }
+  if (state.previewUpdated || sync.hadStaleView) {
+    // Either this action changed the screen even though its request reported an
+    // error (for example a timeout after the tap was already delivered), or an
+    // earlier action's preview was still ahead of the tree. Keep the live frame
+    // and resync the tree in the background.
+    state.syncing = true;
+    state.syncPhase = 'tree';
+    state.treeStale = true;
+    renderSyncUI();
+    void refresh({reason: 'action'});
+    return;
+  }
+  actionSync = null;
+  state.syncing = false;
+  state.syncPhase = 'idle';
+  state.treeStale = false;
+  state.previewUpdated = false;
+  renderSyncUI();
 }
 
 async function executeAction({
@@ -2958,6 +3260,7 @@ async function executeAction({
   state.action.inFlight = {kind, description, buttonId};
   state.action.last = null;
   updateActionUI();
+  const sync = beginActionSync();
   let succeeded = false;
   try {
     const result = await postAction(endpoint, body, timeoutMs);
@@ -2967,7 +3270,6 @@ async function executeAction({
     state.action.last = {tone: 'success', message};
     showToast(message, 'success', 2800);
     succeeded = true;
-    schedulePostActionRefresh();
   } catch (error) {
     let message = error && typeof error.message === 'string' && error.message.trim() !== '' ? error.message : '操作失败，请重试';
     message = redactSensitiveText(message, sensitive);
@@ -2976,6 +3278,10 @@ async function executeAction({
   } finally {
     state.action.inFlight = null;
     updateActionUI();
+  }
+  if (sync && actionSync === sync && sync.epoch === actionEpoch) {
+    if (succeeded) markActionSyncPostSuccess(sync);
+    else handleActionSyncFailure(sync);
   }
   return succeeded;
 }
@@ -3322,6 +3628,16 @@ function handleScreenMouseMove(event) {
   state.pointer.y = point.y;
   state.pointer.inBounds = true;
   updatePointerCoords();
+  if (state.treeStale) {
+    // Hit testing against the old tree would point at the wrong controls now
+    // that the screenshot is newer; keep showing live device coordinates.
+    if (state.hoverSource === 'canvas') {
+      state.hoverPath = null;
+      state.hoverSource = null;
+      updateOverlay();
+    }
+    return;
+  }
   if (state.mode !== 'inspect') {
     // Operate mode keeps hover quiet: only the persistent selection highlight
     // stays visible while the pointer is used for device gestures.
@@ -3368,7 +3684,7 @@ function clearSelection() {
 }
 
 function handleScreenClick(event) {
-  if (state.mode !== 'inspect' || event.button !== 0 || !isStageReady()) return;
+  if (state.mode !== 'inspect' || event.button !== 0 || !isStageReady() || state.treeStale) return;
   const point = eventToLogicalPoint(event);
   if (!point) return;
   const hit = findCanvasControl(point.x, point.y, state.snapshot.screen);
@@ -3677,7 +3993,7 @@ function handleGlobalKeyDown(event) {
 
   if (event.key === 'F5') {
     event.preventDefault();
-    refresh({reason: 'shortcut'});
+    if (!state.syncing) refresh({reason: 'shortcut'});
     return;
   }
 
@@ -3786,7 +4102,7 @@ function updateAutoTimer() {
   }
   if (!state.autoRefreshMs) return;
   autoTimer = setInterval(() => {
-    if (document.hidden || inFlight) return;
+    if (document.hidden || inFlight || state.syncing) return;
     refresh({reason: 'auto'});
   }, state.autoRefreshMs);
 }

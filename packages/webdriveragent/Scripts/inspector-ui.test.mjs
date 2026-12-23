@@ -6,6 +6,7 @@ import {
   GESTURE_DRAG_THRESHOLD_PX,
   GESTURE_HOLD_MS,
   GESTURE_RIGHT_CLICK_HOLD_MS,
+  SCREENSHOT_ENDPOINT,
   SnapshotError,
   TEXT_INPUT_TYPES,
   buildCopyPayload,
@@ -29,6 +30,7 @@ import {
   getParentPath,
   getTextInputType,
   getTypeTone,
+  hashScreenshotBytes,
   hitTest,
   isBackgroundNode,
   isContainerNode,
@@ -44,6 +46,7 @@ import {
   resolveTextTarget,
   searchNodes,
   serializeNodeJson,
+  shouldStopLivePreview,
   validateTextAction,
 } from '../WebDriverAgentLib/Inspector/inspector.js';
 
@@ -1026,6 +1029,43 @@ test('nodeMatchesQuery is case-insensitive and ignores non-primitive fields', ()
 });
 
 /* ------------------------------------------------------------------ */
+/* Live interaction responsiveness                                     */
+/* ------------------------------------------------------------------ */
+
+test('hashScreenshotBytes fingerprints bytes deterministically without crypto.subtle', () => {
+  const first = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+  const same = new Uint8Array(first);
+  const changed = new Uint8Array(first);
+  changed[changed.length - 1] = 0xff;
+  assert.equal(hashScreenshotBytes(first), hashScreenshotBytes(same));
+  assert.notEqual(hashScreenshotBytes(first), hashScreenshotBytes(changed));
+  assert.notEqual(hashScreenshotBytes(new Uint8Array([1, 2, 3])), hashScreenshotBytes(new Uint8Array([1, 2, 3, 0])));
+  assert.equal(hashScreenshotBytes(first.buffer), hashScreenshotBytes(first));
+  const offsetView = new Uint8Array(first.buffer, 1, 5);
+  assert.equal(hashScreenshotBytes(offsetView), hashScreenshotBytes(new Uint8Array([...offsetView])));
+  assert.equal(hashScreenshotBytes(null), '');
+  assert.equal(hashScreenshotBytes('png'), '');
+  assert.match(hashScreenshotBytes(first), /^\d+:[0-9a-f]{8}:[0-9a-f]{8}$/);
+});
+
+test('shouldStopLivePreview stops on failure, stable frames, no-change grace, and hard limits', () => {
+  assert.equal(shouldStopLivePreview({startedAt: 100, now: 1000}), false);
+  assert.equal(shouldStopLivePreview({startedAt: 0, now: 4500}), true);
+  assert.equal(shouldStopLivePreview({startedAt: NaN, now: 0}), true);
+  assert.equal(shouldStopLivePreview({startedAt: 0, now: 100, postDone: true, postSucceeded: false}), true);
+  // Wait for two identical frames after a visual change before stopping.
+  assert.equal(shouldStopLivePreview({startedAt: 0, now: 1000, postDone: true, postSucceeded: true, postDoneAt: 900, changed: true, stableFrames: 1}), false);
+  assert.equal(shouldStopLivePreview({startedAt: 0, now: 1200, postDone: true, postSucceeded: true, postDoneAt: 900, changed: true, stableFrames: 2}), true);
+  // No visual change: leave a short grace window after the POST, then stop.
+  assert.equal(shouldStopLivePreview({startedAt: 0, now: 1100, postDone: true, postSucceeded: true, postDoneAt: 900, changed: false, stableFrames: 5}), false);
+  assert.equal(shouldStopLivePreview({startedAt: 0, now: 1200, postDone: true, postSucceeded: true, postDoneAt: 900, changed: false, stableFrames: 5}), true);
+  // A continuously changing screen cannot keep the watcher alive forever.
+  assert.equal(shouldStopLivePreview({startedAt: 0, now: 2600, postDone: true, postSucceeded: true, postDoneAt: 900, changed: true, stableFrames: 0}), false);
+  assert.equal(shouldStopLivePreview({startedAt: 0, now: 2700, postDone: true, postSucceeded: true, postDoneAt: 900, changed: true, stableFrames: 0}), true);
+  assert.equal(shouldStopLivePreview({startedAt: 0, now: 1000, postDone: true, postSucceeded: true, postDoneAt: null, changed: true, stableFrames: 2}), true);
+});
+
+/* ------------------------------------------------------------------ */
 /* WDA-served assets                                                   */
 /* ------------------------------------------------------------------ */
 
@@ -1128,6 +1168,15 @@ test('inspector JS uses the contract action endpoints and no unsafe HTML sinks',
   for (const endpoint of Object.values(ACTION_ENDPOINTS)) {
     assert.ok(source.includes(endpoint), `inspector.js must use ${endpoint}`);
   }
+  assert.ok(source.includes(SCREENSHOT_ENDPOINT), 'inspector.js must use the live screenshot endpoint');
+  assert.ok(
+    source.includes('fetchImpl(`${SCREENSHOT_ENDPOINT}?ts=${Date.now()}`'),
+    'live preview must fetch the screenshot endpoint',
+  );
+  assert.match(source, /requestPreviewScreenshot/);
+  assert.match(source, /watchLiveScreenshots/);
+  assert.match(source, /shouldStopLivePreview/);
+  assert.doesNotMatch(source, /ACTION_SETTLE_MS/, 'actions must not wait for a fixed settle before refreshing');
   assert.match(source, /method:\s*'POST'/);
   assert.match(source, /Content-Type':\s*'application\/json'/);
   assert.match(source, /setPointerCapture/);
@@ -1172,5 +1221,10 @@ test('WDA backend registers the exact inspector action routes without requiring 
     Object.keys(handlers).sort().join(','),
     Object.values(ACTION_ENDPOINTS).sort().join(','),
     'frontend and backend endpoint lists must stay in sync',
+  );
+  assert.ok(source.includes('[application fb_inspectorTree]'), 'inspector snapshot must use the fast inspector tree');
+  assert.ok(
+    source.includes('result = [application fb_tree:excludedAttributes];'),
+    '/source must keep using the generic fb_tree path',
   );
 });

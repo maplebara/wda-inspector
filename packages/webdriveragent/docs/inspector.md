@@ -22,12 +22,13 @@ WDA Inspector 是由 WebDriverAgent 自己提供的网页版 UI 检查与交互�
 ```text
 PC 浏览器
   │  GET /inspector（HTML/CSS/JS）
+  │  GET /inspector/api/screenshot.png（动作期间实时预览轮询）
   │  GET /inspector/api/snapshot（PNG + 控件树 JSON）
   │  POST /inspector/api/{tap,longPress,swipe,text,key}（交互模式）
   ▼
 iPad 上的 WebDriverAgentRunner（XCTest 进程）
   ├─ FBScreenshot：截取原始分辨率 PNG
-  ├─ XCUIApplication.fb_tree：采集当前应用的辅助功能树
+  ├─ XCUIApplication.fb_inspectorTree：采集辅助功能树（检查器专用可见性快路径）
   └─ 返回 JSON；页面 JavaScript 负责命中测试、高亮、树和属性面板
 ```
 
@@ -192,8 +193,9 @@ iproxy 8100 8100 -u <IPAD_UDID>
   1pt。
 - **左键按住不动约 0.6 秒**：发送 0.6 秒长按（`longPress`）。
 - **右键单击**：发送 0.8 秒长按（`longPress`），并阻止浏览器右键菜单。
-- 交互模式下悬停不会显示控件高亮，只保留选中框；按下时显示起点和拖动轨迹。动作进行期间会
-  禁用操作栏并忽略新的拖动，避免并发输入。
+- 交互模式下悬停不会显示控件高亮，只保留选中框；按下时显示起点和拖动轨迹。动作请求进行
+  期间会禁用操作栏并忽略新的拖动，避免并发输入；请求成功后即使控件树仍在后台同步，也可
+  继续在实时画面上操作。
 
 顶部交互操作栏（仅在交互模式可用）：
 
@@ -204,18 +206,32 @@ iproxy 8100 8100 -u <IPAD_UDID>
   “先清空”发送 `clear:true`；文本为空时只有勾选它才能发送（仅清空输入框）。
 - **Home / 音量 + / 音量 −**：发送设备硬件按键。
 - **回车 / 删除**：通过当前聚焦的文本输入发送回车／退格，需要输入框已聚焦。
-- 操作成功后会短暂提示并自动刷新一次快照；失败会显示 WDA 返回的错误信息并保留上次成功
-  快照。单次手势/按键超时 25 秒，文本操作超时 90 秒；动作期间操作栏显示忙碌状态。敏感文本
-  不会回显到错误提示中。
+- 操作成功后短暂提示，并在动作请求尚未返回时就轮询实时截图：设备画面一变化先把新画面显示
+  出来；动作成功后立即在后台取一次新快照，用匹配的控件树替换旧树并恢复高亮/文本目标。
+  失败会显示 WDA 返回的错误信息；若画面已变化但动作请求报错，页面仍会后台重取一次快照
+  重新对齐。单次手势/按键超时 25 秒，文本操作超时 90 秒；动作进行期间操作栏显示忙碌状态。
+  敏感文本不会回显到错误提示中。
 
 > 交互模式向真实设备发送输入，可能修改 App 数据或导致页面跳转，请在发送前确认当前应用和
 > 选中控件。动作接口和 WDA 其他接口一样没有认证；详见下方安全说明。
 
 ### 刷新与反馈
 
-刷新、自动刷新和选中保留逻辑在两种模式下相同。交互模式发送动作后会等约 350ms 再自动刷新
-一次；如果当时已有刷新在进行，会排队再刷新。若动作后设备处于动画中途，可等待页面自动刷新
-或手动按 `F5`。
+刷新、自动刷新和选中保留逻辑在两种模式下相同。交互模式发送动作后采用“先画面、后控件树”
+的两段同步：
+
+1. 动作请求进行中，页面约每 60ms 轮询一次 `/inspector/api/screenshot.png`；设备画面一旦
+   变化就先用新截图刷新舞台（动作的 HTTP 响应此时可能仍在等待 XCTest 稳定），状态胶囊
+   显示“正在点按… · 画面已更新”。
+2. 动作响应成功后立即发起 `/inspector/api/snapshot`，不再等待固定的 settle 延迟。树到达前
+   显示“屏幕已更新 · 控件树同步中…”，暂时隐藏旧高亮并避免按旧树坐标发送文本（文本目标
+   回退为当前键盘焦点），但交互模式仍可继续拖动/点按；后续动作会让旧快照按世代失效，
+   不会覆盖新画面。
+3. 与当前动作匹配的新快照到达后，恢复控件树、属性、高亮与文本目标。若画面已更新但快照
+   失败，错误提示会说明控件树停留在旧状态，可点“重试”或按 `F5` 重新同步。
+
+快照请求排队或同步期间，顶栏“刷新”显示“同步中”，自动刷新暂停；普通刷新失败时仍保留
+上一次成功树与截图继续查看。若动作没有引起画面变化，同步会在短暂宽限后照常完成。
 
 界面文案为中文；页面没有外链资源。使用 `contentSecurityPolicy` 仅加载 WDA 同源脚本/样式，
 所有 WDA 返回的文本用 DOM API 作为纯文本渲染，避免把控件标签当成 HTML 执行。
@@ -230,7 +246,7 @@ iproxy 8100 8100 -u <IPAD_UDID>
 | `/inspector/inspector.css` | 页面样式 |
 | `/inspector/inspector.js` | 页面 ES module，含全部命中/高亮/树/详情逻辑 |
 | `/inspector/api/snapshot` | 截图与控件树合并快照，`application/json; charset=utf-8` |
-| `/inspector/api/screenshot.png` | 当前屏幕原始分辨率 PNG，`image/png` |
+| `/inspector/api/screenshot.png` | 当前屏幕原始分辨率 PNG，`image/png`；交互动作期间用于实时预览轮询 |
 
 `/inspector/api/snapshot` 的主要字段：
 
@@ -266,15 +282,19 @@ iproxy 8100 8100 -u <IPAD_UDID>
 
 - `screen` 与节点 `rect` 使用 iOS 逻辑点；`screenshot.width/height` 是 PNG 像素尺寸。Retina
   iPad 上两者通常相差设备 scale，前端按逻辑点比例把 `rect` 投影到截图显示区域，不假定 1:1。
-- `tree` 直接来自 WDA 的 `fb_tree` 快照，含 `type/rawIdentifier/name/label/value/rect/
-  isVisible/isEnabled/.../children`。`isVisible`、`isAccessible`、`isFocused` 等布尔属性在
-  WDA JSON 中可能是 `"1"`/`"0"`，也可能是 `"true"`/`"false"`；检查器两种编码都识别
-  （真机 `fb_tree` 通常返回 `"1"`/`"0"`）。节点没有稳定 ID；页面的选中状态按树路径
+- `tree` 来自检查器专用的 `fb_inspectorTree` 快照，含 `type/rawIdentifier/name/label/value/rect/
+  isVisible/isEnabled/.../children`。可访问元素沿用 `fb_tree` 的实时可见性；非可访问结构节点
+  由快照缓存、可见后代、`visibleFrame` 与屏幕范围推导，避免每个节点一次实时 AX 查询。
+  因此普通控件可见性一致，但个别非可访问的隐藏容器/装饰节点可能被多报为可见；
+  `/source?format=json`（仍走原 `fb_tree`）可用于精确对照。`isVisible`、`isAccessible`、
+  `isFocused` 等布尔属性在 WDA JSON 中可能是 `"1"`/`"0"`，也可能是 `"true"`/`"false"`；
+  检查器两种编码都识别（真机通常返回 `"1"`/`"0"`）。节点没有稳定 ID；页面的选中状态按树路径
   （如 `0.1.3`）在连续快照间对齐，树变化后路径可能指向不同控件。
 - 失败时返回非 2xx 的 WDA JSON 错误，例如
   `{"value":{"error":"unable to capture screen","message":"…"}}`。前端显示其中的 `message`。
 - 截图和树分两次向 XCTest 请求，**不是跨两个请求的原子事务**；动画或转场中，两者可能来自
-  略有差异的时刻。自动刷新应适度，页面一次只保留一个更新中的请求。
+  略有差异的时刻。实时预览可能先显示动画中间帧，随后由匹配快照收束；页面用动作世代
+  丢弃过期快照，并保证同一时刻只有一个更新中的快照请求。
 
 ### 操作接口（仅 iOS 构建）
 
@@ -346,6 +366,7 @@ npm run test:inspector
 | --- | --- |
 | 新路由注册 | `WebDriverAgentLib/Commands/FBDebugCommands.m` 的 `+routes` |
 | 快照合成与 PNG 尺寸读取 | 同文件 `handleGetInspectorSnapshot:`、`FBInspectorPNGImageSize` |
+| 检查器专用快速树（可见性推导） | `WebDriverAgentLib/Categories/XCUIApplication+FBHelpers.m` 的 `fb_inspectorTree`、`dictionaryForElement:...visibilityOverrides:` |
 | 无 session 的前台 App 选择、屏幕逻辑尺寸 | 同文件 `handleGetInspectorSnapshot:`、`FBInspectorScreenMetrics` |
 | 操作路由与手势/文本/按键处理 | 同文件 `handleInspectorTap:`、`handleInspectorLongPress:`、`handleInspectorSwipe:`、`handleInspectorText:`、`handleInspectorKey:` |
 | HTML/CSS/JS 与安全响应头 | 同文件 `FBInspectorAssetPayload` |
@@ -366,7 +387,7 @@ npm run test:inspector
 | 页面没有“查看/交互”切换，或动作接口返回 404 | 设备运行的是不含交互功能的旧 WDA 构建。需要用当前源码重新构建并安装；仅刷新浏览器无法得到新页面/路由。 |
 | 交互模式下点击无反应 / 动作报错 | 确认已切到“交互”且操作栏为“就绪”，设备解锁、App 在前台；查看动作接口返回的 `message`。点击/滑动要求快照可用，长按在按住时触发，拖动需超过阈值。 |
 | 输入文本提示没有聚焦输入框 | 先在交互模式点按输入框，或在查看模式选中该 `TextField` 后切到交互再发送；回车/删除也需要输入框先获得焦点。 |
-| 动作成功但页面仍显示旧界面 | 页面会在动作后约 350ms 自动刷新一次；若恰逢动画或已有刷新正在进行，会排队刷新，可再按 `F5`。 |
+| 动作成功但页面仍显示旧界面 | 动作期间页面已轮询截图，画面变化即先更新；若控件树仍在同步，舞台右上角会显示“屏幕已更新 · 控件树同步中…”。确认 `/inspector/api/screenshot.png` 可访问；也可按 `F5` 重试同步。 |
 | 页面打开但显示截图错误 | 保持 iPad 解锁并点亮；切到要检查的 App；关闭系统弹窗；稍后重试。某些 DRM/受保护画面拒绝截屏 |
 | 截图正常但控件很少或点不中 | 只采集当前活动应用的辅助功能树；canvas/自绘控件若未暴露 accessibility 元素就无法选中；嵌套 WebView 取决于应用是否暴露其可访问性节点 |
 | 坐标整体偏移 | 检查 `/inspector/api/snapshot` 中 `screen`、`screenshot` 和根 `rect`；确认前台 App 方向/分屏情况，并避免在截屏与取树之间旋转设备；极窄分屏/外接屏可能有 XCTest 自身坐标差异 |
