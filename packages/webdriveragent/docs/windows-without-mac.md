@@ -101,14 +101,14 @@ Windows 和 iOS 设备都不能代替 macOS 编译 XCTest；云端 runner 只负
    Team ID（例如 `com.criss.wda.xctrunner.5VW3GCD3DV`）；此时 go-ios 的 `--bundleid` 和
    `--testrunnerbundleid` 都要填这个**完整实际 ID**。
 
-> 本次实测：Sideloadly 0.80、iPhone XR / iOS 18.6、run 11（提交 `7b7c971`）。取消自动
+> 本次实测：Sideloadly 0.80、iPhone XR / iOS 18.6、run 15（提交 `ba42ac4`）。取消自动
 > Bundle ID、固定 `com.criss.wda.xctrunner` 后，WDA 由 go-ios 启动成功，不需要 SideTap。
 
 ## 三、用 go-ios 启动 WDA
 
 检查器页面、快照和动作接口全部由 WDA 提供，不需要额外 WebDriver 会话。Windows 上用
 [go-ios](https://github.com/danielpaulus/go-ios) 启动已安装的 WDA 并转发 8100 端口。以下流程
-在 Windows、go-ios v1.3.2、iPhone XR / iOS 18.6、run 11 上实测通过。
+在 Windows、go-ios v1.3.2、iPhone XR / iOS 18.6、run 15 上实测通过。
 
 准备：设备用数据线连接、解锁并已信任此电脑、已开启开发者模式；下载 go-ios 的
 `go-ios-win.zip` 并解压出 `ios.exe`（go-ios 是第三方工具，不随本仓库分发）。
