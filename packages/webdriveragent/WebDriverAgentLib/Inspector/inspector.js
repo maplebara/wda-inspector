@@ -3200,44 +3200,55 @@ async function watchLiveScreenshots(sync) {
   let lastHash = sync.baselineHash || null;
   let stableFrames = 0;
   let consecutiveFailures = 0;
-  while (!sync.stopped && actionSync === sync && actionEpoch === sync.epoch) {
-    let frame;
-    try {
-      frame = await requestPreviewScreenshot(sync.abort.signal);
-      consecutiveFailures = 0;
-    } catch {
+  try {
+    while (!sync.stopped && actionSync === sync && actionEpoch === sync.epoch) {
+      let frame;
+      try {
+        frame = await requestPreviewScreenshot(sync.abort.signal);
+        consecutiveFailures = 0;
+      } catch {
+        if (sync.stopped || actionSync !== sync || actionEpoch !== sync.epoch) return;
+        // Screenshot polling is best-effort: retry a transient capture failure a
+        // few times, then let the full snapshot take over.
+        consecutiveFailures += 1;
+        if (consecutiveFailures >= LIVE_PREVIEW_MAX_FAILURES) return;
+        await new Promise((resolve) => setTimeout(resolve, LIVE_PREVIEW_INTERVAL_MS));
+        continue;
+      }
       if (sync.stopped || actionSync !== sync || actionEpoch !== sync.epoch) return;
-      // Screenshot polling is best-effort: retry a transient capture failure a
-      // few times, then let the full snapshot take over.
-      consecutiveFailures += 1;
-      if (consecutiveFailures >= LIVE_PREVIEW_MAX_FAILURES) return;
+      if (lastHash === null) {
+        lastHash = frame.hash;
+        stableFrames = 0;
+        sync.changed = true;
+        applyLivePreviewBlob(frame.blob, frame.hash);
+      } else if (frame.hash !== lastHash) {
+        lastHash = frame.hash;
+        stableFrames = 0;
+        sync.changed = true;
+        applyLivePreviewBlob(frame.blob, frame.hash);
+      } else {
+        stableFrames += 1;
+      }
+      if (shouldStopLivePreview({
+        startedAt: sync.startedAt,
+        now: nowMs(),
+        postDone: sync.postDone,
+        postSucceeded: sync.postSucceeded,
+        postDoneAt: sync.postDoneAt,
+        changed: sync.changed,
+        stableFrames,
+      })) return;
       await new Promise((resolve) => setTimeout(resolve, LIVE_PREVIEW_INTERVAL_MS));
-      continue;
     }
-    if (sync.stopped || actionSync !== sync || actionEpoch !== sync.epoch) return;
-    if (lastHash === null) {
-      lastHash = frame.hash;
-      stableFrames = 0;
-      sync.changed = true;
-      applyLivePreviewBlob(frame.blob, frame.hash);
-    } else if (frame.hash !== lastHash) {
-      lastHash = frame.hash;
-      stableFrames = 0;
-      sync.changed = true;
-      applyLivePreviewBlob(frame.blob, frame.hash);
-    } else {
-      stableFrames += 1;
+  } finally {
+    sync.watchDone = true;
+    // Starting the tree snapshot only after the preview has settled avoids
+    // capturing transitional hierarchies (e.g. 323 nodes mid-navigation) that
+    // would immediately become stale once the animation finishes.
+    if (!sync.stopped && actionSync === sync && sync.epoch === actionEpoch
+        && sync.postDone && sync.postSucceeded) {
+      startActionRefresh(sync);
     }
-    if (shouldStopLivePreview({
-      startedAt: sync.startedAt,
-      now: nowMs(),
-      postDone: sync.postDone,
-      postSucceeded: sync.postSucceeded,
-      postDoneAt: sync.postDoneAt,
-      changed: sync.changed,
-      stableFrames,
-    })) return;
-    await new Promise((resolve) => setTimeout(resolve, LIVE_PREVIEW_INTERVAL_MS));
   }
 }
 
@@ -3266,6 +3277,8 @@ function beginActionSync(refreshDelayMs = 0) {
     postDoneAt: null,
     stopped: false,
     changed: false,
+    watchDone: false,
+    refreshScheduled: false,
     hadStaleView,
     baselineHash,
     refreshDelayMs: Number.isFinite(refreshDelayMs) && refreshDelayMs > 0 ? refreshDelayMs : 0,
@@ -3311,6 +3324,8 @@ function finishActionSyncForEpoch(epoch, {stale = false, keepPreview = false} = 
 
 function startActionRefresh(sync) {
   if (!sync || actionSync !== sync || sync.epoch !== actionEpoch) return;
+  if (sync.refreshScheduled) return;
+  sync.refreshScheduled = true;
   const run = () => {
     sync.refreshTimer = null;
     if (actionSync !== sync || sync.epoch !== actionEpoch) return;
@@ -3330,7 +3345,10 @@ function markActionSyncPostSuccess(sync) {
   sync.postDoneAt = nowMs();
   state.syncPhase = 'tree';
   renderSyncUI();
-  startActionRefresh(sync);
+  // If the screenshot watcher already stopped (long action or settled before
+  // the response arrived), start the snapshot now; otherwise its finally block
+  // starts it once the preview has stabilized.
+  if (sync.watchDone) startActionRefresh(sync);
 }
 
 function handleActionSyncFailure(sync) {
