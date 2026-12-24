@@ -2928,6 +2928,10 @@ const LIVE_PREVIEW_MAX_AFTER_POST_MS = 1800;
 const LIVE_PREVIEW_NO_CHANGE_GRACE_MS = 300;
 const LIVE_PREVIEW_SETTLE_FRAMES = 2;
 const LIVE_PREVIEW_MAX_FAILURES = 4;
+// Home switches away from the inspected app. Give SpringBoard a moment to
+// finish the transition before starting the inspector snapshot; an immediate
+// snapshot can resolve the old application and stall in XCTest quiescence.
+const HOME_REFRESH_DELAY_MS = 600;
 
 /**
  * Decide when the live screenshot watcher can stop polling. Pure helper so the
@@ -3237,9 +3241,13 @@ async function watchLiveScreenshots(sync) {
   }
 }
 
-function beginActionSync() {
+function beginActionSync(refreshDelayMs = 0) {
   if (actionSync) {
     actionSync.stopped = true;
+    if (actionSync.refreshTimer !== null && actionSync.refreshTimer !== undefined) {
+      clearTimeout(actionSync.refreshTimer);
+      actionSync.refreshTimer = null;
+    }
     try {
       actionSync.abort.abort();
     } catch {
@@ -3260,6 +3268,8 @@ function beginActionSync() {
     changed: false,
     hadStaleView,
     baselineHash,
+    refreshDelayMs: Number.isFinite(refreshDelayMs) && refreshDelayMs > 0 ? refreshDelayMs : 0,
+    refreshTimer: null,
     abort: new AbortController(),
   };
   actionSync = sync;
@@ -3280,6 +3290,10 @@ function beginActionSync() {
 
 function finishActionSyncForEpoch(epoch, {stale = false, keepPreview = false} = {}) {
   if (epoch !== actionEpoch) return;
+  if (actionSync && actionSync.refreshTimer !== null && actionSync.refreshTimer !== undefined) {
+    clearTimeout(actionSync.refreshTimer);
+    actionSync.refreshTimer = null;
+  }
   if (actionSync) {
     actionSync.stopped = true;
     try {
@@ -3295,6 +3309,20 @@ function finishActionSyncForEpoch(epoch, {stale = false, keepPreview = false} = 
   if (!keepPreview) state.previewUpdated = false;
 }
 
+function startActionRefresh(sync) {
+  if (!sync || actionSync !== sync || sync.epoch !== actionEpoch) return;
+  const run = () => {
+    sync.refreshTimer = null;
+    if (actionSync !== sync || sync.epoch !== actionEpoch) return;
+    void refresh({reason: 'action'});
+  };
+  if (sync.refreshDelayMs > 0) {
+    sync.refreshTimer = setTimeout(run, sync.refreshDelayMs);
+  } else {
+    run();
+  }
+}
+
 function markActionSyncPostSuccess(sync) {
   if (!sync || actionSync !== sync || sync.epoch !== actionEpoch) return;
   sync.postDone = true;
@@ -3302,7 +3330,7 @@ function markActionSyncPostSuccess(sync) {
   sync.postDoneAt = nowMs();
   state.syncPhase = 'tree';
   renderSyncUI();
-  void refresh({reason: 'action'});
+  startActionRefresh(sync);
 }
 
 function handleActionSyncFailure(sync) {
@@ -3325,7 +3353,7 @@ function handleActionSyncFailure(sync) {
     state.syncPhase = 'tree';
     state.treeStale = true;
     renderSyncUI();
-    void refresh({reason: 'action'});
+    startActionRefresh(sync);
     return;
   }
   actionSync = null;
@@ -3346,12 +3374,13 @@ async function executeAction({
   successMessage,
   onSuccess = null,
   sensitive = '',
+  refreshDelayMs = 0,
 }) {
   if (state.mode !== 'operate' || state.action.inFlight) return false;
   state.action.inFlight = {kind, description, buttonId};
   state.action.last = null;
   updateActionUI();
-  const sync = beginActionSync();
+  const sync = beginActionSync(refreshDelayMs);
   let succeeded = false;
   try {
     const result = await postAction(endpoint, body, timeoutMs);
@@ -3419,6 +3448,7 @@ function handleKeyClick(event) {
     endpoint: request.endpoint,
     body: request.body,
     successMessage: `已发送按键：${request.label}`,
+    refreshDelayMs: request.body.key === 'home' ? HOME_REFRESH_DELAY_MS : 0,
   });
 }
 

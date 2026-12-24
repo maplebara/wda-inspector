@@ -1191,6 +1191,8 @@ test('inspector JS uses the contract action endpoints and no unsafe HTML sinks',
   assert.match(source, /setActiveImageLayer/);
   assert.match(source, /screenshotOverlay/);
   assert.match(source, /\.decode\(\)/);
+  assert.match(source, /HOME_REFRESH_DELAY_MS/);
+  assert.match(source, /startActionRefresh/);
   assert.doesNotMatch(source, /ACTION_SETTLE_MS/, 'actions must not wait for a fixed settle before refreshing');
   assert.match(source, /method:\s*'POST'/);
   assert.match(source, /Content-Type':\s*'application\/json'/);
